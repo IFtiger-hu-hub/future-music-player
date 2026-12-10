@@ -8,6 +8,7 @@ import {
   PlaylistItem,
   PlayMode,
   SourceId,
+  StageLayoutMode,
   ThemeId,
 } from '../types/music';
 import {
@@ -46,6 +47,24 @@ interface PersistedUiPrefs {
   lastTrackSnapshot?: CanonicalTrack;
   lastPlaybackSource?: SourceId;
   lastPlaybackTimeMs?: number;
+}
+
+function loadSavedStageLayoutMode(): StageLayoutMode {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'combo';
+    const saved = window.localStorage.getItem('future_music_stage_layout_mode');
+    if (
+      saved === 'combo' ||
+      saved === 'vinyl' ||
+      saved === 'lyrics' ||
+      saved === 'editorial'
+    ) {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'combo';
 }
 
 function loadPersistedUiPrefs(): PersistedUiPrefs {
@@ -149,6 +168,7 @@ export interface PlayerState {
 
   // Appearance, Desktop Lyric, 10-Band EQ & Merge Audit
   themeId: ThemeId;
+  stageLayoutMode: StageLayoutMode;
   fontScale: number;
   customAccent: string | null;
   isDesktopLyricOpen: boolean;
@@ -208,6 +228,7 @@ export interface PlayerState {
   setDesktopLyricOpen: (open: boolean) => void;
   setDesktopLyricLocked: (locked: boolean) => void;
   setThemeId: (themeId: ThemeId) => void;
+  setStageLayoutMode: (mode: StageLayoutMode) => void;
   setFontScale: (scale: number) => void;
   setCustomAccent: (accent: string | null) => void;
   resetAppearance: () => void;
@@ -289,6 +310,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   isLoadingPlaylistDetail: false,
 
   themeId: initialAppearance.themeId,
+  stageLayoutMode: loadSavedStageLayoutMode(),
   fontScale: initialAppearance.fontScale,
   customAccent: initialAppearance.customAccent,
   isDesktopLyricOpen: false,
@@ -453,6 +475,17 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       `${palette.dark ? '深色沉浸色板' : '浅色温润色板'} (${palette.base}) 已应用并持久化`,
       'success'
     );
+  },
+
+  setStageLayoutMode: (mode) => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem('future_music_stage_layout_mode', mode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    set({ stageLayoutMode: mode });
   },
 
   setFontScale: (scale) => {

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Play,
@@ -26,6 +26,7 @@ import {
   updateNativeMediaSession,
 } from '../services/audioEngine';
 import { toThumbnailCoverUrl } from './TrackTable';
+import { useVinylSpin } from '../utils/useVinylSpin';
 
 const SOURCE_LABELS: Record<SourceId, { name: string; short: string }> = {
   huawei: { name: '华为音乐', short: '华为' },
@@ -107,6 +108,32 @@ const MiniCapsuleProgressLine: React.FC<{
     </div>
   );
 };
+
+const MiniVinylCover: React.FC<{
+  coverUrl: string;
+  title: string;
+  isPlaying: boolean;
+}> = memo(({ coverUrl, title, isPlaying }) => {
+  const miniDiscRef = useVinylSpin<HTMLImageElement>(isPlaying, {
+    durationSec: 20,
+    rampSeconds: 0.3,
+  });
+
+  return (
+    <div className="relative z-10 w-11 h-11 rounded-full overflow-hidden shadow-md ring-2 ring-white/25 transition-transform duration-300 group-hover:scale-105 will-change-transform [transform:translateZ(0)]">
+      <img
+        ref={miniDiscRef}
+        src={toThumbnailCoverUrl(coverUrl)}
+        alt={title}
+        width={44}
+        height={44}
+        decoding="async"
+        style={{ willChange: 'transform' }}
+        className="w-full h-full object-cover"
+      />
+    </div>
+  );
+});
 
 export const FloatingPlayerBar: React.FC = () => {
   const activeNav = usePlayerStore((s) => s.activeNav);
@@ -374,20 +401,11 @@ export const FloatingPlayerBar: React.FC = () => {
           </div>
 
           {/* Circular Album Cover */}
-          <div
-            className={`relative z-10 w-11 h-11 rounded-full overflow-hidden shadow-md ring-2 ring-white/25 transition-transform duration-300 group-hover:scale-105 will-change-transform [transform:translateZ(0)] ${
-              isPlaying ? 'animate-[spin_18s_linear_infinite]' : ''
-            }`}
-          >
-            <img
-              src={toThumbnailCoverUrl(currentTrack.coverUrl)}
-              alt={currentTrack.title}
-              width={44}
-              height={44}
-              decoding="async"
-              className="w-full h-full object-cover"
-            />
-          </div>
+          <MiniVinylCover
+            coverUrl={currentTrack.coverUrl}
+            title={currentTrack.title}
+            isPlaying={isPlaying}
+          />
         </div>
 
         {/* Center: Track Title & Artist */}

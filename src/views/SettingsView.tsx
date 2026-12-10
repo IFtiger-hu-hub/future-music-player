@@ -7,15 +7,55 @@ import {
   Disc3,
   SlidersHorizontal,
   History,
+  LayoutGrid,
+  AlignCenter,
+  BookOpen,
 } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
 import { THEME_PALETTES, CUSTOM_ACCENT_SWATCHES } from '../theme/palettes';
 import { formatDuration } from '../components/TrackTable';
+import { StageLayoutMode } from '../types/music';
+
+const STAGE_STYLE_OPTIONS: Array<{
+  id: StageLayoutMode;
+  label: string;
+  desc: string;
+  icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
+  badge?: string;
+}> = [
+  {
+    id: 'combo',
+    label: '默认组合',
+    desc: '左唱盘封面 + 右滚动歌词双栏',
+    icon: LayoutGrid,
+  },
+  {
+    id: 'vinyl',
+    label: '黑胶唱片',
+    desc: '居中黑胶唱盘 + 拟物唱针动效',
+    icon: Disc3,
+  },
+  {
+    id: 'lyrics',
+    label: '纯歌词',
+    desc: '居中大字演唱会级沉浸歌词',
+    icon: AlignCenter,
+  },
+  {
+    id: 'editorial',
+    label: '唱片封套',
+    desc: '封面取色纯底 · 左大字歌词 · 右倾封套',
+    icon: BookOpen,
+    badge: '新风格',
+  },
+];
 
 export const SettingsView: React.FC = () => {
   const setActiveNav = usePlayerStore((s) => s.setActiveNav);
   const themeId = usePlayerStore((s) => s.themeId);
   const setThemeId = usePlayerStore((s) => s.setThemeId);
+  const stageLayoutMode = usePlayerStore((s) => s.stageLayoutMode);
+  const setStageLayoutMode = usePlayerStore((s) => s.setStageLayoutMode);
   const fontScale = usePlayerStore((s) => s.fontScale);
   const setFontScale = usePlayerStore((s) => s.setFontScale);
   const customAccent = usePlayerStore((s) => s.customAccent);
@@ -271,6 +311,73 @@ export const SettingsView: React.FC = () => {
                 />
               ))}
             </div>
+          </div>
+        </div>
+
+        {/* Immersive Playback Detail Page Style Selector */}
+        <div className="pt-4 border-t border-white/[0.06] space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <div className="text-[13px] font-semibold text-white">
+                沉浸式播放详情页风格
+              </div>
+              <div className="text-[11.5px] text-white/50 mt-0.5">
+                保留原有三种模式，新增「唱片封套」排版（播放页顶部或数字键 1–4 也可随时切换）
+              </div>
+            </div>
+            <span className="badge-lossless">4 种风格可选</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {STAGE_STYLE_OPTIONS.map((opt) => {
+              const Icon = opt.icon;
+              const selected = stageLayoutMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setStageLayoutMode(opt.id)}
+                  style={{
+                    borderColor: selected
+                      ? 'var(--theme-accent)'
+                      : undefined,
+                  }}
+                  className={`p-3.5 rounded-[16px] border-2 text-left transition-all cursor-pointer flex flex-col justify-between gap-2.5 ${
+                    selected
+                      ? 'bg-white/[0.09] shadow-sm'
+                      : 'bg-white/[0.04] border-white/[0.08] hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Icon
+                        className="w-4 h-4"
+                        style={
+                          selected
+                            ? { color: 'var(--theme-accent)' }
+                            : undefined
+                        }
+                      />
+                      <span className="text-[13px] font-semibold text-white">
+                        {opt.label}
+                      </span>
+                      {opt.badge && (
+                        <span className="badge-lossless">{opt.badge}</span>
+                      )}
+                    </div>
+                    {selected && (
+                      <Check
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: 'var(--theme-accent)' }}
+                      />
+                    )}
+                  </div>
+                  <div className="text-[11.5px] text-white/55 leading-relaxed">
+                    {opt.desc}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>

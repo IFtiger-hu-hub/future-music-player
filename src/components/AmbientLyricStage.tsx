@@ -19,21 +19,31 @@ import {
   Minimize2,
   AlignCenter,
   LayoutGrid,
+  BookOpen,
 } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
 import {
+  deriveSleevePalette,
   glowCss,
+  parseHexRgb,
   pickAccent,
   shadeBackdropPixel,
   type Rgb,
 } from './backdropShade';
-import { CanonicalTrack, SourceId, LyricLine } from '../types/music';
+import {
+  CanonicalTrack,
+  SourceId,
+  LyricLine,
+  StageLayoutMode,
+} from '../types/music';
+import { EditorialStageView } from './EditorialStageView';
 import {
   buildLyricRenderSegments,
   computeGlyphKaraokeState,
   findActiveLyricIndex,
 } from '../utils/lyricUtils';
 import { formatDuration } from './TrackTable';
+import { useVinylSpin } from '../utils/useVinylSpin';
 
 const SOURCE_LABELS: Record<SourceId, string> = {
   huawei: '华为音乐',
@@ -42,9 +52,9 @@ const SOURCE_LABELS: Record<SourceId, string> = {
   webdav: 'WebDAV 云盘',
 };
 
-export type StageLayoutMode = 'combo' | 'vinyl' | 'lyrics';
+export type { StageLayoutMode };
 
-const LAYOUT_MODES: Array<{
+export const LAYOUT_MODES: Array<{
   id: StageLayoutMode;
   label: string;
   icon: React.FC<{ className?: string }>;
@@ -52,6 +62,7 @@ const LAYOUT_MODES: Array<{
   { id: 'combo', label: '默认组合', icon: LayoutGrid },
   { id: 'vinyl', label: '黑胶唱片', icon: Disc3 },
   { id: 'lyrics', label: '纯歌词', icon: AlignCenter },
+  { id: 'editorial', label: '唱片封套', icon: BookOpen },
 ];
 
 /**
@@ -136,6 +147,7 @@ function gaussianBlurImageData(
 interface PrebakedCoverResult {
   baseUrl: string;
   glowColor: string;
+  accentRgb: Rgb;
 }
 
 const prebakedCache = new Map<string, PrebakedCoverResult>();
@@ -189,7 +201,7 @@ function bakeCoverFromImage(
 
     const baseUrl = baseCanvas.toDataURL('image/jpeg', 0.85);
     const glowColor = glowCss(accent);
-    const entry = { baseUrl, glowColor };
+    const entry = { baseUrl, glowColor, accentRgb: accent };
     prebakedCache.set(coverUrl, entry);
     return entry;
   } catch {
@@ -249,6 +261,7 @@ interface CrossfadingBackdropState {
   prevBaseUrl: string;
   activeBaseUrl: string;
   glowColor: string;
+  accentRgb: Rgb | null;
   transitionKey: number;
 }
 
@@ -265,6 +278,7 @@ function useCrossfadingCoverBackdrop(coverUrl: string): CrossfadingBackdropState
       prevBaseUrl: '',
       activeBaseUrl: initial?.baseUrl || '',
       glowColor: initial?.glowColor || 'rgba(250,45,72,0.22)',
+      accentRgb: initial?.accentRgb || null,
       transitionKey: 0,
     };
   });
@@ -282,6 +296,7 @@ function useCrossfadingCoverBackdrop(coverUrl: string): CrossfadingBackdropState
           prevBaseUrl: prev.activeBaseUrl,
           activeBaseUrl: entry.baseUrl,
           glowColor: entry.glowColor,
+          accentRgb: entry.accentRgb,
           transitionKey: prev.transitionKey + 1,
         };
       });
@@ -514,6 +529,73 @@ const LyricLineText: React.FC<{
   return <span className="!text-white/90">{line.text}</span>;
 });
 
+const VinylDiscPlatter: React.FC<{
+  track: CanonicalTrack;
+  spinActive: boolean;
+  ringPaddingClass: string;
+  initialAngleDeg?: number;
+  sharedAngleRef?: React.MutableRefObject<number>;
+}> = memo(({ track, spinActive, ringPaddingClass, initialAngleDeg = 0, sharedAngleRef }) => {
+  const discRef = useVinylSpin<HTMLDivElement>(spinActive, {
+    durationSec: 24,
+    rampSeconds: 0.35,
+    initialAngleDeg,
+    sharedAngleRef,
+  });
+
+  return (
+    <div className="w-full h-full rounded-full shadow-[0_32px_88px_rgba(0,0,0,0.82)] ring-1 ring-white/15">
+      <div
+        ref={discRef}
+        style={{
+          willChange: 'transform',
+          background:
+            'conic-gradient(from 35deg, #101014 0deg, #26262F 45deg, #101014 95deg, #1F1F27 180deg, #292933 225deg, #101014 280deg, #1B1B22 360deg)',
+        }}
+        className={`w-full h-full rounded-full ${ringPaddingClass} relative flex items-center justify-center`}
+      >
+        <div className="absolute inset-4 rounded-full border border-white/[0.06] pointer-events-none" />
+        <div className="absolute inset-9 rounded-full border border-white/[0.05] pointer-events-none" />
+        <div className="absolute inset-14 rounded-full border border-white/[0.06] pointer-events-none" />
+
+        <div className="w-full h-full rounded-full overflow-hidden ring-4 ring-[#0A0A0E] shadow-2xl relative">
+          <img
+            src={track.coverUrl}
+            alt={track.title}
+            draggable={false}
+            decoding="async"
+            className="w-full h-full object-cover select-none pointer-events-none"
+          />
+          <div className="absolute inset-0 m-auto w-5 h-5 rounded-full bg-[#0A0A0E] border border-white/35 shadow-md" />
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const SpinningCoverImage: React.FC<{
+  src: string;
+  alt: string;
+  isPlaying: boolean;
+  className?: string;
+}> = memo(({ src, alt, isPlaying, className }) => {
+  const imgRef = useVinylSpin<HTMLImageElement>(isPlaying, {
+    durationSec: 24,
+    rampSeconds: 0.3,
+  });
+
+  return (
+    <img
+      ref={imgRef}
+      src={src}
+      alt={alt}
+      decoding="async"
+      style={{ willChange: 'transform' }}
+      className={className}
+    />
+  );
+});
+
 /**
  * NetEase Cloud Music Style Vinyl Turntable (`黑胶唱片机`):
  * - Supports left/right slide track-switch animation (`vinylSlideOutLeft` / `vinylSlideInRight` & reverse)
@@ -540,9 +622,11 @@ const NeteaseVinylTurntable: React.FC<{
     onPrevTrack,
   }) => {
     const prevTrackRef = useRef<CanonicalTrack>(track);
+    const activeAngleRef = useRef(0);
     const [outgoingTrack, setOutgoingTrack] = useState<CanonicalTrack | null>(
       null
     );
+    const [outgoingAngle, setOutgoingAngle] = useState(0);
     const [slideDir, setSlideDir] = useState<'next' | 'prev'>('next');
     const [isSwitching, setIsSwitching] = useState(false);
     const [tonearmLiftedForSwitch, setTonearmLiftedForSwitch] = useState(false);
@@ -558,6 +642,8 @@ const NeteaseVinylTurntable: React.FC<{
       }
       const dir = usePlayerStore.getState().lastSwitchDirection || 'next';
       setSlideDir(dir);
+      setOutgoingAngle(activeAngleRef.current);
+      activeAngleRef.current = 0;
       setOutgoingTrack(prevTrackRef.current);
       setIsSwitching(true);
       setTonearmLiftedForSwitch(true);
@@ -617,37 +703,6 @@ const NeteaseVinylTurntable: React.FC<{
       variant === 'vinyl'
         ? 'p-[56px] sm:p-[68px] lg:p-[76px] xl:p-[82px] 2xl:p-[88px]'
         : 'p-[54px] xl:p-[66px] 2xl:p-[72px]';
-
-    const renderDiscPlatter = (
-      discTrack: CanonicalTrack,
-      spinActive: boolean
-    ) => (
-      <div
-        style={{
-          willChange: 'transform',
-          animation: 'vinylSlowSpin 34s linear infinite',
-          animationPlayState: spinActive ? 'running' : 'paused',
-          background:
-            'conic-gradient(from 35deg, #101014 0deg, #26262F 45deg, #101014 95deg, #1F1F27 180deg, #292933 225deg, #101014 280deg, #1B1B22 360deg)',
-        }}
-        className={`w-full h-full rounded-full ${ringPaddingClass} shadow-[0_32px_88px_rgba(0,0,0,0.82)] ring-1 ring-white/15 relative flex items-center justify-center`}
-      >
-        <div className="absolute inset-4 rounded-full border border-white/[0.06] pointer-events-none" />
-        <div className="absolute inset-9 rounded-full border border-white/[0.05] pointer-events-none" />
-        <div className="absolute inset-14 rounded-full border border-white/[0.06] pointer-events-none" />
-
-        <div className="w-full h-full rounded-full overflow-hidden ring-4 ring-[#0A0A0E] shadow-2xl relative">
-          <img
-            src={discTrack.coverUrl}
-            alt={discTrack.title}
-            draggable={false}
-            decoding="async"
-            className="w-full h-full object-cover select-none pointer-events-none"
-          />
-          <div className="absolute inset-0 m-auto w-5 h-5 rounded-full bg-[#0A0A0E] border border-white/35 shadow-md" />
-        </div>
-      </div>
-    );
 
     if (!vinylPlatterStyle) {
       return (
@@ -747,7 +802,12 @@ const NeteaseVinylTurntable: React.FC<{
             }}
             className="absolute inset-0 pointer-events-none z-10"
           >
-            {renderDiscPlatter(outgoingTrack, false)}
+            <VinylDiscPlatter
+              track={outgoingTrack}
+              spinActive={false}
+              ringPaddingClass={ringPaddingClass}
+              initialAngleDeg={outgoingAngle}
+            />
           </div>
         )}
 
@@ -769,10 +829,12 @@ const NeteaseVinylTurntable: React.FC<{
           }}
           className="w-full h-full relative z-20"
         >
-          {renderDiscPlatter(
-            track,
-            isPlaying && !tonearmLiftedForSwitch && !isDragging
-          )}
+          <VinylDiscPlatter
+            track={track}
+            spinActive={isPlaying && !tonearmLiftedForSwitch && !isDragging}
+            ringPaddingClass={ringPaddingClass}
+            sharedAngleRef={activeAngleRef}
+          />
         </div>
       </div>
     );
@@ -804,6 +866,13 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
   const isPlayQueueOpen = usePlayerStore((s) => s.isPlayQueueOpen);
   const setPlayQueueOpen = usePlayerStore((s) => s.setPlayQueueOpen);
   const playQueue = usePlayerStore((s) => s.playQueue);
+  const tracks = usePlayerStore((s) => s.tracks);
+  const playlists = usePlayerStore((s) => s.playlists);
+  const playTrack = usePlayerStore((s) => s.playTrack);
+  const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
+  const clearQueue = usePlayerStore((s) => s.clearQueue);
+  const layoutMode = usePlayerStore((s) => s.stageLayoutMode);
+  const setStageLayoutMode = usePlayerStore((s) => s.setStageLayoutMode);
 
   const [showTranslation, setShowTranslation] = useState(true);
   const [showRomanization, setShowRomanization] = useState(true);
@@ -820,25 +889,17 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
       : 0
   );
 
-  const [layoutMode, setLayoutMode] = useState<StageLayoutMode>(() => {
-    try {
-      const saved = window.localStorage?.getItem('future_music_stage_layout_mode');
-      if (saved === 'combo' || saved === 'vinyl' || saved === 'lyrics') {
-        return saved;
-      }
-    } catch {
-      // ignore
-    }
-    return 'combo';
-  });
-
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hudIdle, setHudIdle] = useState(false);
   const idleTimerRef = useRef<number | null>(null);
 
   const [vinylPlatterStyle, setVinylPlatterStyle] = useState(true);
+  const handleTogglePlatterStyle = useCallback(
+    () => setVinylPlatterStyle((v) => !v),
+    []
+  );
 
-  const { prevBaseUrl, activeBaseUrl, glowColor, transitionKey } =
+  const { prevBaseUrl, activeBaseUrl, glowColor, accentRgb, transitionKey } =
     useCrossfadingCoverBackdrop(currentTrack.coverUrl);
 
   // Pre-warm adjacent (next & prev) track covers in idle background so switching tracks
@@ -858,14 +919,12 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
     return () => window.clearTimeout(timer);
   }, [currentTrack.id]);
 
-  const handleSelectLayoutMode = (mode: StageLayoutMode) => {
-    setLayoutMode(mode);
-    try {
-      window.localStorage?.setItem('future_music_stage_layout_mode', mode);
-    } catch {
-      // ignore
-    }
-  };
+  const handleSelectLayoutMode = useCallback(
+    (mode: StageLayoutMode) => {
+      setStageLayoutMode(mode);
+    },
+    [setStageLayoutMode]
+  );
 
   const toggleFullscreen = useCallback(async () => {
     const nextFs = !isFullscreen;
@@ -914,11 +973,16 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
         document.activeElement?.tagName !== 'INPUT'
       ) {
         handleSelectLayoutMode('lyrics');
+      } else if (
+        e.key === '4' &&
+        document.activeElement?.tagName !== 'INPUT'
+      ) {
+        handleSelectLayoutMode('editorial');
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isStageOpen, toggleFullscreen]);
+  }, [isStageOpen, toggleFullscreen, handleSelectLayoutMode]);
 
   const resetHudIdleTimer = useCallback(() => {
     setHudIdle((prev) => (prev ? false : prev));
@@ -968,7 +1032,7 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
   }, []);
 
   useEffect(() => {
-    if (!isStageOpen || isUserScrolling || layoutMode === 'vinyl') return;
+    if (!isStageOpen || isUserScrolling || layoutMode === 'vinyl' || layoutMode === 'editorial') return;
     const container = scrollContainerRef.current;
     const targetEl = lineRefs.current[activeLineIndex];
     if (container && targetEl) {
@@ -994,16 +1058,28 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
     [setVolume]
   );
 
+  const renderEditorialLyricLine = useCallback(
+    (line: LyricLine, isActiveLine: boolean) => (
+      <LyricLineText line={line} isActiveLine={isActiveLine} />
+    ),
+    []
+  );
+
+  const resolvedAccentRgb =
+    accentRgb ||
+    parseHexRgb(currentTrack.dominantColors?.[0] || '') || {
+      r: 120,
+      g: 32,
+      b: 48,
+    };
+  const sleevePalette = deriveSleevePalette(resolvedAccentRgb);
+
   return (
     <div
       onMouseMove={resetHudIdleTimer}
       className="relative w-full h-full flex flex-col justify-between overflow-hidden"
     >
       <style>{`
-        @keyframes vinylSlowSpin {
-          0%   { transform: rotate(0deg); }
-          100% { transform: rotate(360deg); }
-        }
         @keyframes subtleGlowDrift {
           0%   { transform: translate3d(-18%, -12%, 0) scale(1); }
           50%  { transform: translate3d(22%, 14%, 0) scale(1.18); }
@@ -1031,6 +1107,68 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
         }
       `}</style>
 
+      {layoutMode === 'editorial' ? (
+        <>
+          <div
+            className="absolute inset-0 pointer-events-none select-none z-0 transition-[background] duration-700"
+            style={{
+              background: `radial-gradient(circle at 72% 44%, ${sleevePalette.baseHex} 0%, ${sleevePalette.deepHex} 78%)`,
+            }}
+          />
+          <EditorialStageView
+            currentTrack={currentTrack}
+            tracks={tracks}
+            playlists={playlists}
+            playQueue={playQueue}
+            isPlaying={isPlaying}
+            volume={volume}
+            playMode={playMode}
+            activeLineIndex={activeLineIndex}
+            showTranslation={showTranslation}
+            showRomanization={showRomanization}
+            sleevePalette={sleevePalette}
+            hudIdle={hudIdle}
+            activeSourceForPlayback={activeSourceForPlayback}
+            lyricOffsetMs={lyricOffsetMs}
+            isDesktopLyricOpen={isDesktopLyricOpen}
+            isDesktopLyricLocked={isDesktopLyricLocked}
+            isFullscreen={isFullscreen}
+            layoutMode={layoutMode}
+            renderLyricLine={renderEditorialLyricLine}
+            onSelectLayoutMode={handleSelectLayoutMode}
+            onTogglePlay={togglePlay}
+            onPrevTrack={prevTrack}
+            onNextTrack={nextTrack}
+            onSeekToMs={seekToMs}
+            onToggleFavorite={toggleFavorite}
+            onCyclePlayMode={cyclePlayMode}
+            onVolumeChange={handleVolumePct}
+            onCloseStage={() => {
+              if (isFullscreen) {
+                void toggleFullscreen();
+              }
+              setStageOpen(false);
+            }}
+            onPlayTrack={(t) => playTrack(t)}
+            onRemoveFromQueue={removeFromQueue}
+            onClearQueue={clearQueue}
+            onSwitchSource={switchPlaybackSource}
+            onAdjustLyricOffset={adjustLyricOffset}
+            onToggleTranslation={() => setShowTranslation((v) => !v)}
+            onToggleRomanization={() => setShowRomanization((v) => !v)}
+            onToggleDesktopLyric={() => setDesktopLyricOpen(!isDesktopLyricOpen)}
+            onToggleDesktopLyricLock={() =>
+              setDesktopLyricLocked(!isDesktopLyricLocked)
+            }
+            onToggleFullscreen={() => void toggleFullscreen()}
+            onOpenEq={() => {
+              setStageOpen(false);
+              setActiveNav('settings');
+            }}
+          />
+        </>
+      ) : (
+        <>
       {/* =====================================================================
           ULTRA-LIGHTWEIGHT GPU BACKDROP WITH DUAL-BUFFER CROSSFADE
           - Zero CSS `filter: blur()` on full-screen nodes (eliminates track-switch hitch)
@@ -1505,13 +1643,10 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
 
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3 min-w-0 w-52">
-                <img
+                <SpinningCoverImage
                   src={currentTrack.coverUrl}
                   alt={currentTrack.title}
-                  style={{
-                    animation: 'vinylSlowSpin 34s linear infinite',
-                    animationPlayState: isPlaying ? 'running' : 'paused',
-                  }}
+                  isPlaying={isPlaying}
                   className="w-10 h-10 rounded-full object-cover ring-1 ring-white/25 shrink-0 shadow-md"
                 />
                 <div className="min-w-0 flex-1">
@@ -1606,7 +1741,7 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
                 isPlaying={isPlaying}
                 variant="combo"
                 vinylPlatterStyle={vinylPlatterStyle}
-                onTogglePlatterStyle={() => setVinylPlatterStyle((v) => !v)}
+                onTogglePlatterStyle={handleTogglePlatterStyle}
                 onNextTrack={nextTrack}
                 onPrevTrack={prevTrack}
               />
@@ -1616,13 +1751,11 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
                   <div className="lg:hidden w-11 h-11 rounded-full overflow-hidden ring-1 ring-white/20 shrink-0 shadow-md">
-                    <img
+                    <SpinningCoverImage
                       src={currentTrack.coverUrl}
                       alt={currentTrack.title}
-                      decoding="async"
-                      className={`w-full h-full object-cover ${
-                        isPlaying ? 'animate-[spin_22s_linear_infinite]' : ''
-                      }`}
+                      isPlaying={isPlaying}
+                      className="w-full h-full object-cover"
                     />
                   </div>
                   <div className="min-w-0 flex-1">
@@ -1814,6 +1947,8 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
       )}
 
       <div className="relative z-10 pb-2" />
+        </>
+      )}
     </div>
   );
 };

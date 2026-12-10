@@ -6,6 +6,8 @@ export type SourceId = 'huawei' | 'netease' | 'local' | 'webdav';
 
 export type PlayMode = 'sequential' | 'repeat_one' | 'shuffle';
 
+export type StageLayoutMode = 'combo' | 'vinyl' | 'lyrics' | 'editorial';
+
 export type NavSection =
   | 'favorites'
   | 'local_playlists'

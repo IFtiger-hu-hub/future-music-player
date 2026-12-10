@@ -609,12 +609,3 @@ html.desktop-lyric-window #root {
     transform: rotate(360deg);
   }
 }
-
-@keyframes vinylSlowSpin {
-  0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
-}
