@@ -12,19 +12,89 @@ function clampByte(n: number): number {
   return Math.max(0, Math.min(255, Math.round(n)));
 }
 
-/** Most chromatic swatch, including bright accent colors but not near-white. */
+/**
+ * WCAG 2.x relative luminance (linearized sRGB) for contrast checks against pure white type.
+ */
+export function wcagLuminance({ r, g, b }: Rgb): number {
+  const toLinear = (channel: number) => {
+    const s = clampByte(channel) / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/**
+ * Contrast ratio of white (#FFFFFF) foreground text over the given RGB backdrop.
+ */
+export function contrastRatioAgainstWhite(bg: Rgb): number {
+  const bgLum = wcagLuminance(bg);
+  return 1.05 / (bgLum + 0.05);
+}
+
+/**
+ * Format an RGB color as an `rgba(r, g, b, alpha)` CSS string with clamped alpha.
+ */
+export function formatRgbAlpha(rgb: Rgb, alpha: number): string {
+  const safeAlpha = Number.isFinite(alpha)
+    ? Math.max(0, Math.min(1, Number(alpha.toFixed(3))))
+    : 1;
+  return `rgba(${clampByte(rgb.r)}, ${clampByte(rgb.g)}, ${clampByte(rgb.b)}, ${safeAlpha})`;
+}
+
+/**
+ * Dominant vibrant hue swatch, weighted against single-pixel compression fringes
+ * when analyzing full cover samples while preserving direct max-chroma behavior for small sets.
+ */
 export function pickAccent(pixels: Rgb[]): Rgb {
   let maxSat = -1;
   let best: Rgb = { r: 220, g: 80, b: 100 };
+  const buckets = Array.from({ length: 12 }, () => ({
+    count: 0,
+    sumChroma: 0,
+    bestChroma: -1,
+    bestRgb: best,
+  }));
+  let chromaticCount = 0;
+
   for (const { r, g, b } of pixels) {
     const luma = relativeLuma(r, g, b);
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    if (sat > maxSat && luma > 24 && luma < 252) {
-      maxSat = sat;
-      best = { r, g, b };
+    if (luma > 24 && luma < 252) {
+      if (sat > maxSat) {
+        maxSat = sat;
+        best = { r, g, b };
+      }
+      if (sat > 20) {
+        chromaticCount++;
+        const { h } = rgbToHsl({ r, g, b });
+        const bucketIdx = Math.min(11, Math.floor(h * 12));
+        const bucket = buckets[bucketIdx];
+        bucket.count += 1;
+        bucket.sumChroma += sat;
+        if (sat > bucket.bestChroma) {
+          bucket.bestChroma = sat;
+          bucket.bestRgb = { r, g, b };
+        }
+      }
     }
   }
-  return best;
+
+  if (chromaticCount < 12) {
+    return best;
+  }
+
+  let bestScore = -1;
+  let winner = best;
+  for (const bucket of buckets) {
+    if (bucket.count === 0) continue;
+    const avgChroma = bucket.sumChroma / bucket.count;
+    const score = Math.pow(bucket.count, 0.55) * avgChroma;
+    if (score > bestScore) {
+      bestScore = score;
+      winner = bucket.bestRgb;
+    }
+  }
+  return winner;
 }
 
 /**
@@ -37,7 +107,6 @@ export function shadeBackdropPixel(
   b: number,
   accent: Rgb
 ): Rgb {
-  const luma = relativeLuma(r, g, b);
   const sat = Math.max(r, g, b) - Math.min(r, g, b);
   const neutral = sat < 46 ? 1 - sat / 46 : 0;
   const mix = neutral * 0.55;

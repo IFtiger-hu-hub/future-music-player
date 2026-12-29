@@ -1,13 +1,21 @@
-use std::path::{Path, PathBuf};
-use rusqlite::{params, Connection, Result as SqlResult};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+mod snapshot;
+mod sync;
 
 use crate::matcher::{clean_title, detect_version, fold, Version};
+use rusqlite::{params, Connection, Result as SqlResult};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub const DEFAULT_PROFILE: &str = "local";
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
+
+static SHARED_DB: OnceLock<Mutex<LibraryDb>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtistDto {
@@ -32,8 +40,8 @@ pub struct SourceTrackInput {
     pub album: Option<AlbumDto>,
     pub duration_ms: Option<i64>,
     pub cover_url: String,
-    pub access: String,   // "full" | "preview" | "unknown"
-    pub quality: String,  // "lossless" | "hires" | "standard"
+    pub access: String,  // "full" | "preview" | "unknown"
+    pub quality: String, // "lossless" | "hires" | "standard"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,14 +56,95 @@ pub struct CanonicalRowSummary {
     pub sources: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AuthorizedFallbackMatch {
+    pub source: String,
+    pub source_track_id: String,
+    pub quality: String,
+    pub duration_seconds: Option<u64>,
+    pub score: f64,
+}
+
 pub struct LibraryDb {
     pub conn: Connection,
 }
 
+pub(crate) fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn normalize_artists_key(artists: &[ArtistDto]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for a in artists {
+        let replaced = a
+            .name
+            .replace(" / ", "/")
+            .replace('、', "/")
+            .replace(';', "/")
+            .replace(" feat. ", "/")
+            .replace(" ft. ", "/")
+            .replace(" Feat. ", "/")
+            .replace(" Ft. ", "/");
+        for seg in replaced.split('/') {
+            let f = fold(seg);
+            if !f.is_empty() && !parts.contains(&f) {
+                parts.push(f);
+            }
+        }
+    }
+    parts.sort();
+    parts.join("|")
+}
+
+/// Parse frontend track IDs (`hw_track_...`, `hw_...`, `ncm_...`, `local_...`, `webdav_...`, `trk_...`)
+/// into `(optional_source, stripped_id)`.
+pub(crate) fn parse_frontend_track_id(raw: &str) -> (Option<&'static str>, &str) {
+    if let Some(rest) = raw.strip_prefix("hw_track_") {
+        (Some("huawei"), rest)
+    } else if let Some(rest) = raw.strip_prefix("hw_") {
+        (Some("huawei"), rest)
+    } else if let Some(rest) = raw.strip_prefix("ncm_") {
+        (Some("netease"), rest)
+    } else if let Some(rest) = raw.strip_prefix("local_") {
+        (Some("local"), rest)
+    } else if let Some(rest) = raw.strip_prefix("webdav_") {
+        (Some("webdav"), rest)
+    } else {
+        (None, raw)
+    }
+}
+
+/// Run a closure against the process-wide shared SQLite connection (reusing WAL & bounded page/stmt caches).
+pub fn with_shared_db<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&LibraryDb) -> Result<T, String>,
+{
+    if SHARED_DB.get().is_none() {
+        let db = LibraryDb::open_default().map_err(|e| format!("无法打开本地音乐数据库: {e}"))?;
+        let _ = SHARED_DB.set(Mutex::new(db));
+    }
+    let mutex = SHARED_DB
+        .get()
+        .ok_or_else(|| "数据库初始化失败".to_string())?;
+    let guard = mutex
+        .lock()
+        .map_err(|_| "数据库锁异常 (poisoned)".to_string())?;
+    f(&guard)
+}
+
 impl LibraryDb {
-    /// Open an on-disk or in-memory SQLite database and apply the 23-table schema.
     pub fn open_in_memory() -> SqlResult<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
         Self::init(conn)
     }
 
@@ -64,9 +153,11 @@ impl LibraryDb {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        let _ = conn.pragma_update(None, "cache_size", -4000); // Limit SQLite page cache to 4MB
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "cache_size", -4000); // Limit SQLite page cache to ~4 MiB
         let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
         Self::init(conn)
     }
@@ -149,25 +240,99 @@ impl LibraryDb {
             |row| row.get(0),
         )?;
 
+        let now_ms = now_epoch_ms();
+        let digest = sha256_hex(SCHEMA_SQL);
+
         if has_migrations == 0 {
-            conn.execute_batch(SCHEMA_SQL)?;
-            let mut hasher = Sha256::new();
-            hasher.update(SCHEMA_SQL.as_bytes());
-            let digest = hex::encode(hasher.finalize());
-            conn.execute(
-                "INSERT INTO schema_migrations(version, ddl_digest, applied_at) VALUES(1, ?1, ?2)",
-                params![digest, 1731110400000i64],
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA_SQL)?;
+            tx.execute(
+                "INSERT INTO schema_migrations(version, ddl_digest, applied_at) VALUES(?1, ?2, ?3)",
+                params![CURRENT_SCHEMA_VERSION, digest, now_ms],
             )?;
-            conn.execute(
-                "INSERT INTO profiles(id, name, created_at) VALUES(?1, 'Default Profile', ?2)",
-                params![DEFAULT_PROFILE, 1731110400000i64],
+            tx.execute(
+                "INSERT OR IGNORE INTO profiles(id, name, created_at) VALUES(?1, 'Default Profile', ?2)",
+                params![DEFAULT_PROFILE, now_ms],
             )?;
+            tx.commit()?;
+        } else {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO profiles(id, name, created_at) VALUES(?1, 'Default Profile', ?2)",
+                params![DEFAULT_PROFILE, now_ms],
+            );
+
+            let current_ver: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+
+            if current_ver < 2 {
+                Self::migrate_v1_to_v2(&conn, &digest, now_ms)?;
+            }
+            // Ensure fast lookup index exists on already-migrated v2 DBs without altering table count
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_identity_source_track_id ON source_identities(source_track_id);",
+            );
         }
 
         Ok(Self { conn })
     }
 
-    /// Count how many tables exist in the database (verifies the 23-table ASTRA design).
+    pub fn migrate_v1_to_v2(conn: &Connection, digest: &str, now_ms: i64) -> SqlResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS binding_origins_v2 (
+               binding_id INTEGER NOT NULL,
+               origin_kind TEXT NOT NULL CHECK(origin_kind IN ('favorites','playlist','local','webdav','legacy')),
+               origin_key TEXT NOT NULL,
+               active INTEGER NOT NULL CHECK(active IN (0,1)),
+               last_seen_run TEXT,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY(binding_id,origin_kind,origin_key)
+             );
+             INSERT OR IGNORE INTO binding_origins_v2(binding_id, origin_kind, origin_key, active, last_seen_run, updated_at)
+               SELECT binding_id, origin_kind, origin_key, active, last_seen_run, updated_at FROM binding_origins;
+             DROP TABLE binding_origins;
+             ALTER TABLE binding_origins_v2 RENAME TO binding_origins;
+             CREATE INDEX IF NOT EXISTS idx_origin_collection ON binding_origins(origin_kind,origin_key,active);
+             CREATE INDEX IF NOT EXISTS idx_origin_active_binding ON binding_origins(binding_id) WHERE active=1;
+             DROP INDEX IF EXISTS idx_tracks_candidates;
+             CREATE INDEX IF NOT EXISTS idx_tracks_candidates ON tracks(norm_title,version_key,norm_artists) WHERE merged_into IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_tracks_active_updated ON tracks(updated_at DESC) WHERE merged_into IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_identity_source_track_id ON source_identities(source_track_id);",
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_migrations(version, ddl_digest, applied_at) VALUES(2, ?1, ?2)",
+            params![digest, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn with_savepoint<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce() -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        self.conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+        match f() {
+            Ok(val) => {
+                self.conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+                ));
+                Err(err)
+            }
+        }
+    }
+
     pub fn table_count(&self) -> SqlResult<usize> {
         let count: i64 = self.conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -177,31 +342,31 @@ impl LibraryDb {
         Ok(count as usize)
     }
 
-    /// Deterministic canonical track ID from initial (source, source_track_id).
     pub fn canonical_id_for(source: &str, source_track_id: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(source.as_bytes());
-        hasher.update(&[0u8]);
+        hasher.update([0u8]);
         hasher.update(source_track_id.as_bytes());
         let sum = hasher.finalize();
         format!("trk_{}", hex::encode(&sum[..12]))
     }
 
-    /// Resolve a track ID across `merged_into` alias chains with cycle detection.
     pub fn resolve_track_id(&self, track_id: &str) -> Result<String, String> {
         let mut current = track_id.to_string();
         let mut visited = Vec::with_capacity(8);
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT merged_into FROM tracks WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
         loop {
             if visited.contains(&current) {
-                return Err(format!("cycle detected in merged_into chain starting at {track_id}"));
+                return Err(format!(
+                    "cycle detected in merged_into chain starting at {track_id}"
+                ));
             }
             visited.push(current.clone());
 
-            let next: Option<Option<String>> = match self.conn.query_row(
-                "SELECT merged_into FROM tracks WHERE id = ?1",
-                params![current],
-                |row| row.get(0),
-            ) {
+            let next: Option<Option<String>> = match stmt.query_row(params![current], |row| row.get(0)) {
                 Ok(v) => Some(v),
                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
                 Err(e) => return Err(e.to_string()),
@@ -215,7 +380,64 @@ impl LibraryDb {
         }
     }
 
-    /// Upsert a source account and mark it current for that source.
+    pub(crate) fn resolve_frontend_id_to_canonical(&self, raw_id: &str) -> String {
+        if raw_id.starts_with("trk_") {
+            if let Ok(resolved) = self.resolve_track_id(raw_id) {
+                return resolved;
+            }
+        }
+        let (src_opt, stripped) = parse_frontend_track_id(raw_id);
+        if let Some(src) = src_opt {
+            if src == "webdav" && stripped.starts_with("trk_") {
+                if let Ok(resolved) = self.resolve_track_id(stripped) {
+                    return resolved;
+                }
+            }
+            if let Ok(mut stmt) = self.conn.prepare_cached(
+                "SELECT home_track_id FROM source_identities WHERE source = ?1 AND source_track_id = ?2 LIMIT 1",
+            ) {
+                if let Ok(home) = stmt.query_row(params![src, stripped], |r| r.get::<_, String>(0)) {
+                    return self.resolve_track_id(&home).unwrap_or(home);
+                }
+            }
+        }
+        if let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT home_track_id FROM source_identities WHERE source_track_id = ?1 LIMIT 1",
+        ) {
+            if let Ok(home) = stmt.query_row(params![stripped], |r| r.get::<_, String>(0)) {
+                return self.resolve_track_id(&home).unwrap_or(home);
+            }
+        }
+        raw_id.to_string()
+    }
+
+    pub(crate) fn is_merge_blocked(&self, candidate_a: &str, candidate_b: &str) -> bool {
+        let mut stmt = match self.conn.prepare_cached(
+            "SELECT mb.left_anchors_json, mb.right_anchors_json
+             FROM merge_blocks mb
+             JOIN merge_decisions md ON md.id = mb.merge_id
+             WHERE md.revoked_at IS NOT NULL",
+        ) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        for row in rows.flatten() {
+            let left: Vec<String> = serde_json::from_str(&row.0).unwrap_or_default();
+            let right: Vec<String> = serde_json::from_str(&row.1).unwrap_or_default();
+            if (left.iter().any(|x| x == candidate_a) && right.iter().any(|x| x == candidate_b))
+                || (left.iter().any(|x| x == candidate_b) && right.iter().any(|x| x == candidate_a))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn upsert_account(
         &self,
         source: &str,
@@ -224,46 +446,69 @@ impl LibraryDb {
         state: &str,
         now_ms: i64,
     ) -> SqlResult<String> {
-        let acc_id = format!("acc_{}_{}", source, &account_key[..account_key.len().min(12)]);
-        self.conn.execute(
-            "UPDATE source_accounts SET is_current = 0 WHERE source = ?1",
-            params![source],
-        )?;
-        self.conn.execute(
-            "INSERT INTO source_accounts(id, source, account_key, account_label, state, is_current, session_generation, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, 1, 1, ?6)
-             ON CONFLICT(source, account_key) DO UPDATE SET
-               account_label = excluded.account_label,
-               state = excluded.state,
-               is_current = 1,
-               session_generation = source_accounts.session_generation + 1,
-               updated_at = excluded.updated_at",
-            params![acc_id, source, account_key, account_label, state, now_ms],
-        )?;
-        Ok(acc_id)
+        let acc_hash = sha256_hex(account_key);
+        let acc_id = format!("acc_{}_{}", source, &acc_hash[..16]);
+        self.with_savepoint("sp_upsert_account", || {
+            self.conn
+                .prepare_cached("UPDATE source_accounts SET is_current = 0 WHERE source = ?1")?
+                .execute(params![source])?;
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO source_accounts(id, source, account_key, account_label, state, is_current, session_generation, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 1, 1, ?6)
+                     ON CONFLICT(source, account_key) DO UPDATE SET
+                       account_label = excluded.account_label,
+                       state = excluded.state,
+                       is_current = 1,
+                       session_generation = source_accounts.session_generation + 1,
+                       updated_at = excluded.updated_at",
+                )?
+                .execute(params![acc_id, source, account_key, account_label, state, now_ms])?;
+            let actual_id: String = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM source_accounts WHERE source = ?1 AND account_key = ?2",
+                )?
+                .query_row(params![source, account_key], |r| r.get(0))?;
+            Ok(actual_id)
+        })
     }
 
-    /// Upsert a track from a provider/local source into `tracks`, `source_identities`, `source_bindings`,
-    /// and `binding_origins`. Automatically merges into an existing canonical track if normalized title
-    /// and artist match with compatible version.
-    pub fn upsert_track_and_binding(
+    /// Core cached-prepared-statement track & binding upsert logic (without outer savepoint overhead,
+    /// suitable for high-throughput batch transactions).
+    pub(crate) fn upsert_track_and_binding_fast(
         &self,
         account_id: &str,
         origin_kind: &str,
         origin_key: &str,
         input: &SourceTrackInput,
+        custom_digest: Option<&str>,
+        evidence_json: &str,
         now_ms: i64,
     ) -> SqlResult<String> {
-        // 1. Check if (source, source_track_id) already has a permanent identity
-        let existing_identity: Option<(i64, String)> = match self.conn.query_row(
-            "SELECT id, home_track_id FROM source_identities WHERE source = ?1 AND source_track_id = ?2",
-            params![input.source, input.source_track_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ) {
-            Ok(v) => Some(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(e),
+        let existing_identity: Option<(i64, String, String)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, home_track_id, metadata_digest FROM source_identities WHERE source = ?1 AND source_track_id = ?2",
+            )?;
+            match stmt.query_row(params![input.source, input.source_track_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            }
         };
+
+        let safe_duration_ms = input.duration_ms.filter(|&d| d >= 0);
+
+        // Fast path for unchanged incremental local scans: skip string folding & track updates
+        if let (Some((id_row, home_id, old_digest)), Some(new_dig)) = (&existing_identity, custom_digest) {
+            if old_digest == new_dig {
+                let resolved = self.resolve_track_id(home_id).unwrap_or_else(|_| home_id.clone());
+                self.upsert_binding_and_origin(*id_row, account_id, origin_kind, origin_key, input, evidence_json, now_ms)?;
+                return Ok(resolved);
+            }
+        }
 
         let artists_json = serde_json::to_string(&input.artists).unwrap_or_else(|_| "[]".into());
         let album_json = match &input.album {
@@ -277,44 +522,103 @@ impl LibraryDb {
         let version_json = serde_json::to_string(&version).unwrap_or_else(|_| "{}".into());
         let version_key = version.key();
         let norm_title = fold(&clean_title(&input.title));
-        let norm_artists = input
-            .artists
-            .iter()
-            .map(|a| fold(&a.name))
-            .collect::<Vec<_>>()
-            .join("|");
+        let norm_artists = normalize_artists_key(&input.artists);
 
-        let mut digest_hasher = Sha256::new();
-        digest_hasher.update(input.title.as_bytes());
-        digest_hasher.update(artists_json.as_bytes());
-        let metadata_digest = hex::encode(digest_hasher.finalize());
+        let metadata_digest = match custom_digest {
+            Some(d) => d.to_string(),
+            None => {
+                let mut digest_hasher = Sha256::new();
+                digest_hasher.update(input.title.as_bytes());
+                digest_hasher.update(artists_json.as_bytes());
+                hex::encode(digest_hasher.finalize())
+            }
+        };
 
-        let (identity_id, canonical_track_id) = if let Some((id_row, home_id)) = existing_identity {
+        let (identity_id, canonical_track_id) = if let Some((id_row, home_id, _)) = existing_identity {
             let resolved = self.resolve_track_id(&home_id).unwrap_or(home_id);
+            if !input.cover_url.trim().is_empty() || safe_duration_ms.is_some() {
+                let _ = self
+                    .conn
+                    .prepare_cached(
+                        "UPDATE tracks
+                         SET cover_url = CASE WHEN trim(cover_url) = '' AND trim(?1) <> '' THEN ?1 ELSE cover_url END,
+                             duration_ms = COALESCE(duration_ms, ?2),
+                             updated_at = ?3
+                         WHERE id = ?4",
+                    )?
+                    .execute(params![input.cover_url, safe_duration_ms, now_ms, resolved]);
+            }
+            if custom_digest.is_some() {
+                let _ = self
+                    .conn
+                    .prepare_cached(
+                        "UPDATE source_identities
+                         SET title = ?1, artists_json = ?2, album_json = ?3, cover_url = ?4,
+                             duration_ms = COALESCE(?5, duration_ms), metadata_digest = ?6,
+                             revision = revision + 1, updated_at = ?7
+                         WHERE id = ?8",
+                    )?
+                    .execute(params![
+                        input.title,
+                        artists_json,
+                        album_json,
+                        input.cover_url,
+                        safe_duration_ms,
+                        metadata_digest,
+                        now_ms,
+                        id_row
+                    ]);
+            }
             (id_row, resolved)
         } else {
-            // 2. Look for an existing unmerged canonical track with matching norm_title & version_key & artist overlap
-            let candidate_id: Option<String> = match self.conn.query_row(
-                "SELECT id FROM tracks WHERE merged_into IS NULL AND norm_title = ?1 AND version_key = ?2 AND norm_artists = ?3 LIMIT 1",
-                params![norm_title, version_key, norm_artists],
-                |row| row.get(0),
-            ) {
-                Ok(v) => Some(v),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e),
+            let new_id = Self::canonical_id_for(&input.source, &input.source_track_id);
+            let candidate_id: Option<String> = {
+                let mut cstmt = self.conn.prepare_cached(
+                    "SELECT id FROM tracks WHERE merged_into IS NULL AND norm_title = ?1 AND version_key = ?2 AND norm_artists = ?3 LIMIT 5",
+                )?;
+                let crows = cstmt.query_map(
+                    params![norm_title, version_key, norm_artists],
+                    |r| r.get::<_, String>(0),
+                )?;
+                let mut chosen = None;
+                for cid in crows.flatten() {
+                    if !self.is_merge_blocked(&cid, &new_id) {
+                        chosen = Some(cid);
+                        break;
+                    }
+                }
+                chosen
             };
 
             let home_track_id = if let Some(existing_track_id) = candidate_id {
+                if !input.cover_url.trim().is_empty() || safe_duration_ms.is_some() {
+                    let _ = self
+                        .conn
+                        .prepare_cached(
+                            "UPDATE tracks
+                             SET cover_url = CASE WHEN trim(cover_url) = '' AND trim(?1) <> '' THEN ?1 ELSE cover_url END,
+                                 duration_ms = COALESCE(duration_ms, ?2),
+                                 updated_at = ?3
+                             WHERE id = ?4",
+                        )?
+                        .execute(params![
+                            input.cover_url,
+                            safe_duration_ms,
+                            now_ms,
+                            existing_track_id
+                        ]);
+                }
                 existing_track_id
             } else {
-                let new_id = Self::canonical_id_for(&input.source, &input.source_track_id);
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO tracks(
-                        id, title, artists_json, album_json, version_json, version_key,
-                        cover_url, duration_ms, norm_title, norm_artists, merged_into,
-                        revision, created_at, updated_at
-                    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 1, ?11, ?11)",
-                    params![
+                self.conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO tracks(
+                            id, title, artists_json, album_json, version_json, version_key,
+                            cover_url, duration_ms, norm_title, norm_artists, merged_into,
+                            revision, created_at, updated_at
+                        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 1, ?11, ?11)",
+                    )?
+                    .execute(params![
                         new_id,
                         input.title,
                         artists_json,
@@ -322,42 +626,42 @@ impl LibraryDb {
                         version_json,
                         version_key,
                         input.cover_url,
-                        input.duration_ms,
+                        safe_duration_ms,
                         norm_title,
                         norm_artists,
                         now_ms
-                    ],
+                    ])?;
+                let mut ta_stmt = self.conn.prepare_cached(
+                    "INSERT OR IGNORE INTO track_artists(track_id, artist_norm) VALUES(?1, ?2)",
                 )?;
                 for artist in &input.artists {
                     let af = fold(&artist.name);
                     if !af.is_empty() {
-                        self.conn.execute(
-                            "INSERT OR IGNORE INTO track_artists(track_id, artist_norm) VALUES(?1, ?2)",
-                            params![new_id, af],
-                        )?;
+                        ta_stmt.execute(params![new_id, af])?;
                     }
                 }
                 new_id
             };
 
-            // Increment library_clock import_seq
-            self.conn.execute(
-                "UPDATE library_clock SET import_seq = import_seq + 1, revision = revision + 1 WHERE singleton = 1",
-                [],
-            )?;
-            let import_seq: i64 = self.conn.query_row(
-                "SELECT import_seq FROM library_clock WHERE singleton = 1",
-                [],
-                |r| r.get(0),
-            )?;
+            self.conn
+                .prepare_cached(
+                    "UPDATE library_clock SET import_seq = import_seq + 1, revision = revision + 1 WHERE singleton = 1",
+                )?
+                .execute([])?;
+            let import_seq: i64 = self
+                .conn
+                .prepare_cached("SELECT import_seq FROM library_clock WHERE singleton = 1")?
+                .query_row([], |r| r.get(0))?;
 
-            self.conn.execute(
-                "INSERT INTO source_identities(
-                    source, source_track_id, home_track_id, import_seq, first_imported_at,
-                    title, artists_json, album_json, version_json, version_key,
-                    cover_url, duration_ms, metadata_digest, revision, updated_at
-                ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?5)",
-                params![
+            self.conn
+                .prepare_cached(
+                    "INSERT INTO source_identities(
+                        source, source_track_id, home_track_id, import_seq, first_imported_at,
+                        title, artists_json, album_json, version_json, version_key,
+                        cover_url, duration_ms, metadata_digest, revision, updated_at
+                    ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?5)",
+                )?
+                .execute(params![
                     input.source,
                     input.source_track_id,
                     home_track_id,
@@ -369,78 +673,146 @@ impl LibraryDb {
                     version_json,
                     version_key,
                     input.cover_url,
-                    input.duration_ms,
+                    safe_duration_ms,
                     metadata_digest
-                ],
-            )?;
+                ])?;
             let id_row = self.conn.last_insert_rowid();
             (id_row, home_track_id)
         };
 
-        // 3. Upsert source_bindings and binding_origins
-        self.conn.execute(
-            "INSERT INTO source_bindings(identity_id, account_id, access, quality, evidence_json, last_seen_at)
-             VALUES(?1, ?2, ?3, ?4, '{}', ?5)
-             ON CONFLICT(identity_id, account_id) DO UPDATE SET
-               access = excluded.access,
-               quality = excluded.quality,
-               last_seen_at = excluded.last_seen_at",
-            params![identity_id, account_id, input.access, input.quality, now_ms],
+        self.upsert_binding_and_origin(
+            identity_id,
+            account_id,
+            origin_kind,
+            origin_key,
+            input,
+            evidence_json,
+            now_ms,
         )?;
-
-        let binding_id: i64 = self.conn.query_row(
-            "SELECT id FROM source_bindings WHERE identity_id = ?1 AND account_id = ?2",
-            params![identity_id, account_id],
-            |r| r.get(0),
-        )?;
-
-        self.conn.execute(
-            "INSERT INTO binding_origins(binding_id, origin_kind, origin_key, active, updated_at)
-             VALUES(?1, ?2, ?3, 1, ?4)
-             ON CONFLICT(binding_id, origin_kind, origin_key) DO UPDATE SET
-               active = 1,
-               updated_at = excluded.updated_at",
-            params![binding_id, origin_kind, origin_key, now_ms],
-        )?;
-
         Ok(canonical_track_id)
     }
 
-    /// Add a canonical track to `favorites` and `member_refs`.
-    /// Per invariant: remote updates never delete favorites even if origin is deactivated.
+    fn upsert_binding_and_origin(
+        &self,
+        identity_id: i64,
+        account_id: &str,
+        origin_kind: &str,
+        origin_key: &str,
+        input: &SourceTrackInput,
+        evidence_json: &str,
+        now_ms: i64,
+    ) -> SqlResult<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO source_bindings(identity_id, account_id, access, quality, evidence_json, last_seen_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(identity_id, account_id) DO UPDATE SET
+                   access = excluded.access,
+                   quality = excluded.quality,
+                   evidence_json = excluded.evidence_json,
+                   last_seen_at = excluded.last_seen_at",
+            )?
+            .execute(params![
+                identity_id,
+                account_id,
+                input.access,
+                input.quality,
+                evidence_json,
+                now_ms
+            ])?;
+
+        let binding_id: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM source_bindings WHERE identity_id = ?1 AND account_id = ?2",
+            )?
+            .query_row(params![identity_id, account_id], |r| r.get(0))?;
+
+        self.conn
+            .prepare_cached(
+                "INSERT INTO binding_origins(binding_id, origin_kind, origin_key, active, updated_at)
+                 VALUES(?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(binding_id, origin_kind, origin_key) DO UPDATE SET
+                   active = 1,
+                   updated_at = excluded.updated_at",
+            )?
+            .execute(params![binding_id, origin_kind, origin_key, now_ms])?;
+        Ok(())
+    }
+
+    pub fn upsert_track_and_binding(
+        &self,
+        account_id: &str,
+        origin_kind: &str,
+        origin_key: &str,
+        input: &SourceTrackInput,
+        now_ms: i64,
+    ) -> SqlResult<String> {
+        self.with_savepoint("sp_upsert_track", || {
+            self.upsert_track_and_binding_fast(
+                account_id,
+                origin_kind,
+                origin_key,
+                input,
+                None,
+                "{}",
+                now_ms,
+            )
+        })
+    }
+
+    pub(crate) fn add_favorite_fast(
+        &self,
+        resolved_track_id: &str,
+        pos: i64,
+        now_ms: i64,
+    ) -> SqlResult<bool> {
+        let changed = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO favorites(profile_id, track_id, position, added_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![DEFAULT_PROFILE, resolved_track_id, pos, now_ms])?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO member_refs(owner_kind, owner_id, ref_key, anchor_track_id, position, added_at, revision)
+                 VALUES('favorites', ?1, ?2, ?2, ?3, ?4, 1)",
+            )?
+            .execute(params![DEFAULT_PROFILE, resolved_track_id, pos, now_ms])?;
+        Ok(changed > 0)
+    }
+
     pub fn add_favorite(&self, track_id: &str, now_ms: i64) -> SqlResult<()> {
-        let resolved = self.resolve_track_id(track_id).unwrap_or_else(|_| track_id.to_string());
-        let next_pos: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM favorites WHERE profile_id = ?1",
-            params![DEFAULT_PROFILE],
-            |r| r.get(0),
-        )?;
+        let resolved = self
+            .resolve_track_id(track_id)
+            .unwrap_or_else(|_| track_id.to_string());
+        self.with_savepoint("sp_add_fav", || {
+            let next_pos: i64 = self
+                .conn
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(position) + 1, 0) FROM favorites WHERE profile_id = ?1",
+                )?
+                .query_row(params![DEFAULT_PROFILE], |r| r.get(0))?;
+            let _ = self.add_favorite_fast(&resolved, next_pos, now_ms)?;
+            Ok(())
+        })
+    }
 
-        self.conn.execute(
-            "INSERT OR IGNORE INTO favorites(profile_id, track_id, position, added_at)
-             VALUES(?1, ?2, ?3, ?4)",
-            params![DEFAULT_PROFILE, resolved, next_pos, now_ms],
-        )?;
-
-        self.conn.execute(
-            "INSERT OR IGNORE INTO member_refs(owner_kind, owner_id, ref_key, anchor_track_id, position, added_at, revision)
-             VALUES('favorites', ?1, ?2, ?2, ?3, ?4, 1)",
-            params![DEFAULT_PROFILE, resolved, next_pos, now_ms],
-        )?;
+    pub fn deactivate_origin(
+        &self,
+        origin_kind: &str,
+        origin_key: &str,
+        now_ms: i64,
+    ) -> SqlResult<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE binding_origins SET active = 0, updated_at = ?3 WHERE origin_kind = ?1 AND origin_key = ?2",
+            )?
+            .execute(params![origin_kind, origin_key, now_ms])?;
         Ok(())
     }
 
-    /// Simulate remote collection un-favoriting: deactivates `binding_origins` for that source,
-    /// while preserving the canonical track in `favorites`.
-    pub fn deactivate_origin(&self, origin_kind: &str, origin_key: &str, now_ms: i64) -> SqlResult<()> {
-        self.conn.execute(
-            "UPDATE binding_origins SET active = 0, updated_at = ?3 WHERE origin_kind = ?1 AND origin_key = ?2",
-            params![origin_kind, origin_key, now_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Merge `loser_id` into `winner_id` and record reversible audit in `merge_decisions` and `merge_before`.
     pub fn merge_tracks(
         &self,
         winner_id: &str,
@@ -455,50 +827,57 @@ impl LibraryDb {
             return Err("cannot merge a track into itself".into());
         }
 
-        let merge_id = format!("merge_{}_{}", &w[..w.len().min(8)], &l[..l.len().min(8)]);
-        self.conn
-            .execute(
+        let digest_input = format!("{w}|{l}|{method}|{now_ms}");
+        let decision_digest = sha256_hex(&digest_input);
+        let merge_id = format!("mrg_{}", &decision_digest[..16]);
+
+        self.with_savepoint("sp_merge_tracks", || {
+            self.conn.execute(
                 "UPDATE tracks SET merged_into = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3",
                 params![w, now_ms, l],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
 
-        // Repoint favorites projection from loser to winner
-        self.conn
-            .execute(
+            self.conn.execute(
                 "UPDATE OR IGNORE favorites SET track_id = ?1 WHERE track_id = ?2",
                 params![w, l],
-            )
-            .map_err(|e| e.to_string())?;
-        self.conn
-            .execute("DELETE FROM favorites WHERE track_id = ?1", params![l])
-            .map_err(|e| e.to_string())?;
+            )?;
+            self.conn
+                .execute("DELETE FROM favorites WHERE track_id = ?1", params![l])?;
 
-        self.conn
-            .execute(
+            self.conn.execute(
+                "INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position, added_at)
+                 SELECT playlist_id, ?1, position, added_at FROM playlist_tracks WHERE track_id = ?2",
+                params![w, l],
+            )?;
+            self.conn.execute(
+                "DELETE FROM playlist_tracks WHERE track_id = ?1",
+                params![l],
+            )?;
+
+            self.conn.execute(
                 "INSERT INTO merge_decisions(
                     id, left_track_id, right_track_id, winner_track_id, loser_track_id,
                     method, score, rules_version, template_version, decision_digest,
                     applied_revision, created_at
-                ) VALUES(?1, ?2, ?3, ?2, ?3, ?4, ?5, 'v1', 'v1', 'sha256_demo', 1, ?6)",
-                params![merge_id, w, l, method, score, now_ms],
-            )
-            .map_err(|e| e.to_string())?;
+                ) VALUES(?1, ?2, ?3, ?2, ?3, ?4, ?5, 'v1', 'v1', ?6, 1, ?7)",
+                params![merge_id, w, l, method, score, decision_digest, now_ms],
+            )?;
 
-        let before_json = serde_json::json!({ "merged_into": null }).to_string();
-        let after_json = serde_json::json!({ "merged_into": w }).to_string();
-        self.conn
-            .execute(
+            let before_json = json!({ "merged_into": null }).to_string();
+            let after_json = json!({ "merged_into": w }).to_string();
+            self.conn.execute(
                 "INSERT INTO merge_before(merge_id, format_version, seq, entity_kind, entity_key, changed_fields_json, before_json, after_json)
                  VALUES(?1, 1, 1, 'track', ?2, '[\"merged_into\"]', ?3, ?4)",
                 params![merge_id, l, before_json, after_json],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
+
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
 
         Ok(merge_id)
     }
 
-    /// Undo a previous merge using `merge_decisions` and `member_refs`, and write a `merge_blocks` entry.
     pub fn undo_merge(&self, merge_id: &str, now_ms: i64) -> Result<(), String> {
         let (winner_id, loser_id): (String, String) = self
             .conn
@@ -509,485 +888,99 @@ impl LibraryDb {
             )
             .map_err(|e| e.to_string())?;
 
-        self.conn
-            .execute(
+        self.with_savepoint("sp_undo_merge", || {
+            self.conn.execute(
                 "UPDATE tracks SET merged_into = NULL, revision = revision + 1, updated_at = ?2 WHERE id = ?1",
                 params![loser_id, now_ms],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
 
-        self.conn
-            .execute(
+            self.conn.execute(
                 "UPDATE merge_decisions SET revoked_at = ?2 WHERE id = ?1",
                 params![merge_id, now_ms],
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
 
-        // Restore favorite projection if member_refs had loser_id
-        let had_loser_fav: i64 = self
-            .conn
-            .query_row(
-                "SELECT count(*) FROM member_refs WHERE owner_kind='favorites' AND anchor_track_id = ?1",
+            if let Ok((orig_pos, orig_added)) = self.conn.query_row(
+                "SELECT position, added_at FROM member_refs WHERE owner_kind='favorites' AND anchor_track_id = ?1 LIMIT 1",
                 params![loser_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if had_loser_fav > 0 {
-            let _ = self.add_favorite(&loser_id, now_ms);
-        }
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO favorites(profile_id, track_id, position, added_at)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![DEFAULT_PROFILE, loser_id, orig_pos, orig_added],
+                )?;
+            }
 
-        // Write merge_blocks so automated matcher won't immediately re-merge
-        let left_json = serde_json::json!([winner_id]).to_string();
-        let right_json = serde_json::json!([loser_id]).to_string();
-        self.conn
-            .execute(
+            let left_json = json!([winner_id]).to_string();
+            let right_json = json!([loser_id]).to_string();
+            self.conn.execute(
                 "INSERT INTO merge_blocks(merge_id, chunk_no, format_version, left_anchors_json, right_anchors_json, created_at)
                  VALUES(?1, 0, 1, ?2, ?3, ?4)",
                 params![merge_id, left_json, right_json, now_ms],
-            )
-            .map_err(|e| e.to_string())?;
-
-        Ok(())
-    }
-
-    /// List all favorite canonical tracks with their mounted active/inactive source bindings.
-    pub fn list_favorites(&self) -> SqlResult<Vec<CanonicalRowSummary>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.title, t.artists_json, t.album_json, t.duration_ms, t.cover_url, t.merged_into
-             FROM favorites f
-             JOIN tracks t ON t.id = f.track_id
-             WHERE f.profile_id = ?1
-             ORDER BY f.position ASC",
-        )?;
-
-        let rows = stmt.query_map(params![DEFAULT_PROFILE], |row| {
-            let id: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            let artists_raw: String = row.get(2)?;
-            let album_raw: String = row.get(3)?;
-            let duration_ms: Option<i64> = row.get(4)?;
-            let cover_url: String = row.get(5)?;
-            let merged_into: Option<String> = row.get(6)?;
-
-            let artists: Vec<ArtistDto> = serde_json::from_str(&artists_raw).unwrap_or_default();
-            let album: Option<AlbumDto> = serde_json::from_str(&album_raw).ok();
-
-            Ok((id, title, artists, album, duration_ms, cover_url, merged_into))
-        })?;
-
-        let mut out = Vec::new();
-        for item in rows {
-            let (id, title, artists, album, duration_ms, cover_url, merged_into) = item?;
-            // Collect all sources whose home_track_id resolves to `id`
-            let mut src_stmt = self.conn.prepare(
-                "SELECT si.source, si.home_track_id FROM source_identities si ORDER BY si.import_seq ASC",
-            )?;
-            let src_rows = src_stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            let mut sources = Vec::new();
-            for sr in src_rows {
-                let (src, home) = sr?;
-                if self.resolve_track_id(&home).unwrap_or(home) == id && !sources.contains(&src) {
-                    sources.push(src);
-                }
-            }
-
-            out.push(CanonicalRowSummary {
-                id,
-                title,
-                artists,
-                album,
-                duration_ms,
-                cover_url,
-                merged_into,
-                sources,
-            });
-        }
-        Ok(out)
-    }
-
-    /// Persist a full Huawei Music cloud sync (favorites + playlists) into the 23-table SQLite database.
-    pub fn persist_huawei_sync(
-        &self,
-        sns_user_id: &str,
-        tracks: &[Value],
-        playlists: &[Value],
-        now_ms: i64,
-    ) -> SqlResult<()> {
-        let acc_id = self.upsert_account(
-            "huawei",
-            sns_user_id,
-            &format!("华为账号 · {sns_user_id}"),
-            "logged_in",
-            now_ms,
-        )?;
-
-        for t in tracks {
-            let Some(cid) = t.get("sourceTrackId").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if cid.is_empty() || title.is_empty() {
-                continue;
-            }
-            let artists: Vec<ArtistDto> = t
-                .get("artists")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|a| a.as_str())
-                        .map(|name| ArtistDto {
-                            id: String::new(),
-                            name: name.to_string(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let album_title = t
-                .get("album")
-                .and_then(|v| v.as_str())
-                .unwrap_or("华为音乐");
-            let dur_secs = t
-                .get("durationSeconds")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(225);
-            let cover = t
-                .get("coverUrl")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let input = SourceTrackInput {
-                source: "huawei".into(),
-                source_track_id: cid.to_string(),
-                title: title.to_string(),
-                artists,
-                album: Some(AlbumDto {
-                    id: String::new(),
-                    title: album_title.to_string(),
-                }),
-                duration_ms: Some(dur_secs * 1000),
-                cover_url: cover,
-                access: "full".into(),
-                quality: "lossless".into(),
-            };
-
-            if let Ok(canon_id) =
-                self.upsert_track_and_binding(&acc_id, "favorites", "huawei:fav", &input, now_ms)
-            {
-                let _ = self.add_favorite(&canon_id, now_ms);
-            }
-        }
-
-        for p in playlists {
-            let Some(raw_pid) = p
-                .get("sourcePlaylistId")
-                .and_then(|v| v.as_str())
-                .or_else(|| p.get("id").and_then(|v| v.as_str()))
-            else {
-                continue;
-            };
-            let source_pid = raw_pid.strip_prefix("pl_hw_").unwrap_or(raw_pid);
-            let name = p
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("华为云端歌单");
-            let desc = p
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("来自华为音乐账号云端歌单");
-            let cover = p.get("coverUrl").and_then(|v| v.as_str()).unwrap_or("");
-            let track_count = p.get("trackCount").and_then(|v| v.as_i64()).unwrap_or(0);
-            let pl_id = format!("pl_hw_{source_pid}");
-
-            self.conn.execute(
-                "INSERT INTO playlists(
-                    id, profile_id, kind, source, source_playlist_id, name, description,
-                    cover_url, track_count, revision, created_at, updated_at, last_synced_at
-                ) VALUES(?1, ?2, 'imported', 'huawei', ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?8)
-                ON CONFLICT(id) DO UPDATE SET
-                  name = excluded.name,
-                  description = excluded.description,
-                  cover_url = excluded.cover_url,
-                  track_count = excluded.track_count,
-                  revision = playlists.revision + 1,
-                  updated_at = excluded.updated_at,
-                  last_synced_at = excluded.last_synced_at",
-                params![
-                    pl_id,
-                    DEFAULT_PROFILE,
-                    source_pid,
-                    name,
-                    desc,
-                    cover,
-                    track_count,
-                    now_ms
-                ],
             )?;
 
-            if let Some(tids) = p.get("trackIds").and_then(|v| v.as_array()) {
-                for (pos, tid_val) in tids.iter().enumerate() {
-                    if let Some(raw_tid) = tid_val.as_str() {
-                        let cid = raw_tid.strip_prefix("hw_").unwrap_or(raw_tid);
-                        let canon_id = self
-                            .conn
-                            .query_row(
-                                "SELECT home_track_id FROM source_identities WHERE source='huawei' AND source_track_id=?1",
-                                params![cid],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .unwrap_or_else(|_| raw_tid.to_string());
-                        let _ = self.conn.execute(
-                            "INSERT OR REPLACE INTO playlist_tracks(playlist_id, track_id, position, added_at)
-                             VALUES(?1, ?2, ?3, ?4)",
-                            params![pl_id, canon_id, pos as i64, now_ms],
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(())
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
     }
 
-    /// Persist a full NetEase Cloud Music sync (favorites + playlists) into the 23-table SQLite database.
-    pub fn persist_netease_sync(
-        &self,
-        uid: &str,
-        nickname: &str,
-        tracks: &[Value],
-        playlists: &[Value],
-        now_ms: i64,
-    ) -> SqlResult<()> {
-        let label = if nickname.trim().is_empty() {
-            format!("网易云 · {uid}")
-        } else {
-            format!("网易云 · {}", nickname.trim())
-        };
-        let acc_id = self.upsert_account("netease", uid, &label, "logged_in", now_ms)?;
-
-        for t in tracks {
-            let Some(cid) = t.get("sourceTrackId").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if cid.is_empty() || title.is_empty() {
-                continue;
-            }
-            let artists: Vec<ArtistDto> = t
-                .get("artists")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|a| a.as_str())
-                        .map(|name| ArtistDto {
-                            id: String::new(),
-                            name: name.to_string(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let album_title = t
-                .get("album")
-                .and_then(|v| v.as_str())
-                .unwrap_or("网易云音乐");
-            let dur_secs = t
-                .get("durationSeconds")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(225);
-            let cover = t
-                .get("coverUrl")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let input = SourceTrackInput {
-                source: "netease".into(),
-                source_track_id: cid.to_string(),
-                title: title.to_string(),
-                artists,
-                album: Some(AlbumDto {
-                    id: String::new(),
-                    title: album_title.to_string(),
-                }),
-                duration_ms: Some(dur_secs * 1000),
-                cover_url: cover,
-                access: "full".into(),
-                quality: "standard".into(),
-            };
-
-            if let Ok(canon_id) =
-                self.upsert_track_and_binding(&acc_id, "favorites", "netease:fav", &input, now_ms)
-            {
-                let _ = self.add_favorite(&canon_id, now_ms);
-            }
-        }
-
-        for p in playlists {
-            let Some(raw_pid) = p
-                .get("sourcePlaylistId")
-                .and_then(|v| v.as_str())
-                .or_else(|| p.get("id").and_then(|v| v.as_str()))
-            else {
-                continue;
-            };
-            let source_pid = raw_pid.strip_prefix("pl_ncm_").unwrap_or(raw_pid);
-            let name = p
-                .get("name")
-                .or_else(|| p.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("网易云歌单");
-            let desc = p
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("来自网易云音乐歌单");
-            let cover = p.get("coverUrl").and_then(|v| v.as_str()).unwrap_or("");
-            let track_count = p.get("trackCount").and_then(|v| v.as_i64()).unwrap_or(0);
-            let pl_id = format!("pl_ncm_{source_pid}");
-
-            self.conn.execute(
-                "INSERT INTO playlists(
-                    id, profile_id, kind, source, source_playlist_id, name, description,
-                    cover_url, track_count, revision, created_at, updated_at, last_synced_at
-                ) VALUES(?1, ?2, 'imported', 'netease', ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?8)
-                ON CONFLICT(id) DO UPDATE SET
-                  name = excluded.name,
-                  description = excluded.description,
-                  cover_url = excluded.cover_url,
-                  track_count = excluded.track_count,
-                  revision = playlists.revision + 1,
-                  updated_at = excluded.updated_at,
-                  last_synced_at = excluded.last_synced_at",
-                params![
-                    pl_id,
-                    DEFAULT_PROFILE,
-                    source_pid,
-                    name,
-                    desc,
-                    cover,
-                    track_count,
-                    now_ms
-                ],
-            )?;
-
-            if let Some(tids) = p.get("trackIds").and_then(|v| v.as_array()) {
-                for (pos, tid_val) in tids.iter().enumerate() {
-                    if let Some(raw_tid) = tid_val.as_str() {
-                        let cid = raw_tid.strip_prefix("ncm_").unwrap_or(raw_tid);
-                        let canon_id = self
-                            .conn
-                            .query_row(
-                                "SELECT home_track_id FROM source_identities WHERE source='netease' AND source_track_id=?1",
-                                params![cid],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .unwrap_or_else(|_| raw_tid.to_string());
-                        let _ = self.conn.execute(
-                            "INSERT OR REPLACE INTO playlist_tracks(playlist_id, track_id, position, added_at)
-                             VALUES(?1, ?2, ?3, ?4)",
-                            params![pl_id, canon_id, pos as i64, now_ms],
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Persist scanned local lossless/standard audio files into SQLite.
-    pub fn persist_local_tracks(&self, tracks: &[SourceTrackInput], now_ms: i64) -> SqlResult<()> {
-        let acc_id = self.upsert_account("local", "local_disk", "本地无损曲库", "logged_in", now_ms)?;
-        for t in tracks {
-            let _ = self.upsert_track_and_binding(&acc_id, "local", "local:music", t, now_ms);
-        }
-        Ok(())
-    }
-
-    /// Persist scanned WebDAV audio tracks and their playlist into SQLite.
-    pub fn persist_webdav_tracks(
-        &self,
-        endpoint: &str,
-        tracks: &[SourceTrackInput],
-        now_ms: i64,
-    ) -> SqlResult<()> {
-        let acc_id = self.upsert_account(
-            "webdav",
-            endpoint,
-            &format!("WebDAV · {endpoint}"),
-            "logged_in",
-            now_ms,
-        )?;
-        let pl_id = "pl_webdav_root";
-        self.conn.execute(
-            "INSERT INTO playlists(
-                id, profile_id, kind, source, source_playlist_id, name, description,
-                cover_url, track_count, revision, created_at, updated_at, last_synced_at
-            ) VALUES(?1, ?2, 'imported', 'webdav', ?3, 'WebDAV · 云盘无损曲库', ?4, '', ?5, 1, ?6, ?6, ?6)
-            ON CONFLICT(id) DO UPDATE SET
-              description = excluded.description,
-              track_count = excluded.track_count,
-              revision = playlists.revision + 1,
-              updated_at = excluded.updated_at,
-              last_synced_at = excluded.last_synced_at",
-            params![
-                pl_id,
-                DEFAULT_PROFILE,
-                endpoint,
-                format!("来自 WebDAV 挂载源 ({endpoint}) 的无损音频"),
-                tracks.len() as i64,
-                now_ms
-            ],
-        )?;
-        self.conn.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
-            params![pl_id],
-        )?;
-        for (pos, t) in tracks.iter().enumerate() {
-            if let Ok(canon_id) =
-                self.upsert_track_and_binding(&acc_id, "webdav", "webdav:root", t, now_ms)
-            {
-                let _ = self.add_favorite(&canon_id, now_ms);
-                let _ = self.conn.execute(
-                    "INSERT OR REPLACE INTO playlist_tracks(playlist_id, track_id, position, added_at)
-                     VALUES(?1, ?2, ?3, ?4)",
-                    params![pl_id, canon_id, pos as i64, now_ms],
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Toggle favorite status in SQLite (`favorites` and `member_refs`).
-    pub fn set_favorite(&self, raw_track_id: &str, is_favorite: bool, now_ms: i64) -> SqlResult<()> {
-        let cid = raw_track_id
-            .strip_prefix("hw_")
-            .or_else(|| raw_track_id.strip_prefix("ncm_"))
-            .or_else(|| raw_track_id.strip_prefix("local_"))
-            .or_else(|| raw_track_id.strip_prefix("webdav_"))
-            .unwrap_or(raw_track_id);
-        let canon_id = self
+    pub(crate) fn load_merged_into_map(&self) -> SqlResult<HashMap<String, Option<String>>> {
+        let mut map = HashMap::new();
+        let mut stmt = self
             .conn
-            .query_row(
-                "SELECT home_track_id FROM source_identities WHERE source_track_id = ?1 LIMIT 1",
-                params![cid],
-                |r| r.get::<_, String>(0),
-            )
-            .unwrap_or_else(|_| raw_track_id.to_string());
+            .prepare_cached("SELECT id, merged_into FROM tracks")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows.flatten() {
+            map.insert(row.0, row.1);
+        }
+        Ok(map)
+    }
 
+    pub(crate) fn resolve_from_map(
+        map: &HashMap<String, Option<String>>,
+        start: &str,
+    ) -> String {
+        let mut current = start.to_string();
+        let mut hops = 0usize;
+        while hops < 16 {
+            match map.get(&current) {
+                Some(Some(parent)) if parent != &current => {
+                    current = parent.clone();
+                    hops += 1;
+                }
+                _ => break,
+            }
+        }
+        current
+    }
+
+    pub fn set_favorite(
+        &self,
+        raw_track_id: &str,
+        is_favorite: bool,
+        now_ms: i64,
+    ) -> SqlResult<()> {
+        let canon_id = self.resolve_frontend_id_to_canonical(raw_track_id);
         if is_favorite {
-            let _ = self.add_favorite(&canon_id, now_ms);
+            self.add_favorite(&canon_id, now_ms)?;
         } else {
-            let _ = self.conn.execute(
-                "DELETE FROM favorites WHERE profile_id = ?1 AND track_id = ?2",
-                params![DEFAULT_PROFILE, canon_id],
-            );
+            self.with_savepoint("sp_unset_fav", || {
+                self.conn
+                    .prepare_cached("DELETE FROM favorites WHERE profile_id = ?1 AND track_id = ?2")?
+                    .execute(params![DEFAULT_PROFILE, canon_id])?;
+                self.conn
+                    .prepare_cached(
+                        "DELETE FROM member_refs WHERE owner_kind = 'favorites' AND owner_id = ?1 AND anchor_track_id = ?2",
+                    )?
+                    .execute(params![DEFAULT_PROFILE, canon_id])?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
 
-    /// Persist a user-created local multi-source playlist and its track members into SQLite.
     pub fn upsert_local_playlist(
         &self,
         playlist_id: &str,
@@ -996,244 +989,71 @@ impl LibraryDb {
         track_ids: &[String],
         now_ms: i64,
     ) -> SqlResult<()> {
-        self.conn.execute(
-            "INSERT INTO playlists(
-                id, profile_id, kind, source, source_playlist_id, name, description,
-                cover_url, track_count, revision, created_at, updated_at
-            ) VALUES(?1, ?2, 'local', NULL, NULL, ?3, ?4, '', ?5, 1, ?6, ?6)
-            ON CONFLICT(id) DO UPDATE SET
-              name = excluded.name,
-              description = excluded.description,
-              track_count = excluded.track_count,
-              revision = playlists.revision + 1,
-              updated_at = excluded.updated_at",
-            params![
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO playlists(
+                    id, profile_id, kind, source, source_playlist_id, name, description,
+                    cover_url, track_count, revision, created_at, updated_at
+                ) VALUES(?1, ?2, 'local', NULL, NULL, ?3, ?4, '', ?5, 1, ?6, ?6)
+                ON CONFLICT(id) DO UPDATE SET
+                  name = excluded.name,
+                  description = excluded.description,
+                  track_count = excluded.track_count,
+                  revision = playlists.revision + 1,
+                  updated_at = excluded.updated_at",
+            )?
+            .execute(params![
                 playlist_id,
                 DEFAULT_PROFILE,
                 name,
                 description,
                 track_ids.len() as i64,
                 now_ms
-            ],
-        )?;
-        self.conn.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
-            params![playlist_id],
-        )?;
-        for (pos, tid) in track_ids.iter().enumerate() {
-            let cid = tid
-                .strip_prefix("hw_track_")
-                .or_else(|| tid.strip_prefix("hw_"))
-                .or_else(|| tid.strip_prefix("ncm_"))
-                .or_else(|| tid.strip_prefix("local_"))
-                .unwrap_or(tid);
-            let canon_id = self
-                .conn
-                .query_row(
-                    "SELECT home_track_id FROM source_identities WHERE source_track_id = ?1 LIMIT 1",
-                    params![cid],
-                    |r| r.get::<_, String>(0),
-                )
-                .unwrap_or_else(|_| tid.to_string());
-            let _ = self.conn.execute(
+            ])?;
+        self.conn
+            .prepare_cached("DELETE FROM playlist_tracks WHERE playlist_id = ?1")?
+            .execute(params![playlist_id])?;
+        {
+            let mut ins_stmt = self.conn.prepare_cached(
                 "INSERT OR REPLACE INTO playlist_tracks(playlist_id, track_id, position, added_at)
                  VALUES(?1, ?2, ?3, ?4)",
-                params![playlist_id, canon_id, pos as i64, now_ms],
-            );
+            )?;
+            for (pos, tid) in track_ids.iter().enumerate() {
+                let canon_id = self.resolve_frontend_id_to_canonical(tid);
+                let _ = ins_stmt.execute(params![playlist_id, canon_id, pos as i64, now_ms]);
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Load the persisted library snapshot (tracks + playlists) from the 23-table SQLite database
-    /// so the UI boots immediately from local disk without waiting for network calls.
-    pub fn load_runtime_snapshot(&self) -> SqlResult<Value> {
-        let mut fav_set = std::collections::HashSet::new();
-        {
-            let mut fstmt = self
-                .conn
-                .prepare("SELECT track_id FROM favorites WHERE profile_id = ?1")?;
-            let frows = fstmt.query_map(params![DEFAULT_PROFILE], |r| r.get::<_, String>(0))?;
-            for fr in frows.flatten() {
-                fav_set.insert(fr);
-            }
-        }
+    pub fn rename_local_playlist(
+        &self,
+        playlist_id: &str,
+        name: &str,
+        description: &str,
+        now_ms: i64,
+    ) -> SqlResult<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE playlists
+                 SET name = ?2, description = ?3, revision = revision + 1, updated_at = ?4
+                 WHERE id = ?1 AND kind = 'local'",
+            )?
+            .execute(params![playlist_id, name, description, now_ms])?;
+        Ok(())
+    }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT t.id, t.title, t.artists_json, t.album_json, t.duration_ms, t.cover_url
-             FROM tracks t
-             WHERE t.merged_into IS NULL
-             ORDER BY t.updated_at DESC
-             LIMIT 500",
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            let artists_raw: String = row.get(2)?;
-            let album_raw: String = row.get(3)?;
-            let duration_ms: Option<i64> = row.get(4)?;
-            let cover_url: String = row.get(5)?;
-            Ok((id, title, artists_raw, album_raw, duration_ms, cover_url))
-        })?;
-
-        let mut tracks_out = Vec::new();
-        for item in rows.flatten() {
-            let (canon_id, title, artists_raw, album_raw, duration_ms, cover_url) = item;
-            let artists_dto: Vec<ArtistDto> =
-                serde_json::from_str(&artists_raw).unwrap_or_default();
-            let artists: Vec<String> = artists_dto.into_iter().map(|a| a.name).collect();
-            let album_title = serde_json::from_str::<AlbumDto>(&album_raw)
-                .map(|a| a.title)
-                .unwrap_or_else(|_| "华为音乐".into());
-
-            // Query bindings for this canonical track
-            let mut bstmt = self.conn.prepare(
-                "SELECT si.source, si.source_track_id, sb.access, sb.quality
-                 FROM source_identities si
-                 LEFT JOIN source_bindings sb ON sb.identity_id = si.id
-                 WHERE si.home_track_id = ?1
-                 ORDER BY si.import_seq ASC",
-            )?;
-            let brows = bstmt.query_map(params![canon_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "full".into()),
-                    r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "lossless".into()),
-                ))
-            })?;
-
-            let mut bindings = Vec::new();
-            let mut primary_hw_cid: Option<String> = None;
-            let mut primary_ncm_cid: Option<String> = None;
-            let mut primary_local_cid: Option<String> = None;
-            let mut primary_webdav_cid: Option<String> = None;
-            for (src, sid, acc, qual) in brows.flatten() {
-                if src == "huawei" && primary_hw_cid.is_none() {
-                    primary_hw_cid = Some(sid.clone());
-                } else if src == "netease" && primary_ncm_cid.is_none() {
-                    primary_ncm_cid = Some(sid.clone());
-                } else if src == "local" && primary_local_cid.is_none() {
-                    primary_local_cid = Some(sid.clone());
-                } else if src == "webdav" && primary_webdav_cid.is_none() {
-                    primary_webdav_cid = Some(sid.clone());
-                }
-                bindings.push(json!({
-                    "source": src,
-                    "sourceTrackId": sid,
-                    "access": acc,
-                    "quality": qual,
-                    "formatLabel": if src == "webdav" {
-                        if qual == "lossless" || qual == "hires" { "WebDAV 无损" } else { "WebDAV 音频" }
-                    } else if qual == "lossless" || qual == "hires" {
-                        "SQ 无损"
-                    } else {
-                        "320k MP3"
-                    }
-                }));
-            }
-            if bindings.is_empty() {
-                continue;
-            }
-
-            let (frontend_id, primary_sid, primary_source) = if let Some(ref cid) = primary_hw_cid {
-                (format!("hw_{cid}"), cid.clone(), "huawei")
-            } else if let Some(ref cid) = primary_ncm_cid {
-                (format!("ncm_{cid}"), cid.clone(), "netease")
-            } else if let Some(ref cid) = primary_webdav_cid {
-                (format!("webdav_{canon_id}"), cid.clone(), "webdav")
-            } else if let Some(ref cid) = primary_local_cid {
-                (format!("local_{cid}"), cid.clone(), "local")
-            } else {
-                (canon_id.clone(), String::new(), "huawei")
-            };
-
-            tracks_out.push(json!({
-                "id": frontend_id,
-                "canonicalId": canon_id,
-                "source": primary_source,
-                "sourceTrackId": primary_sid,
-                "title": title,
-                "artists": if artists.is_empty() { vec!["未知艺人".to_string()] } else { artists },
-                "album": album_title,
-                "durationSeconds": duration_ms.unwrap_or(225_000) / 1000,
-                "coverUrl": cover_url,
-                "isFavorite": fav_set.contains(&canon_id),
-                "bindings": bindings,
-            }));
-        }
-
-        // Load playlists
-        let mut pl_stmt = self.conn.prepare(
-            "SELECT id, kind, source, source_playlist_id, name, description, cover_url, track_count
-             FROM playlists
-             WHERE profile_id = ?1
-             ORDER BY updated_at DESC",
-        )?;
-        let pl_rows = pl_stmt.query_map(params![DEFAULT_PROFILE], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-            ))
-        })?;
-
-        let mut playlists_out = Vec::new();
-        for (pid, kind, src, src_pid, name, desc, cover, tcount) in pl_rows.flatten() {
-            let mut pt_stmt = self.conn.prepare(
-                "SELECT pt.track_id,
-                        si_hw.source_track_id,
-                        si_ncm.source_track_id,
-                        si_dav.source_track_id
-                 FROM playlist_tracks pt
-                 LEFT JOIN source_identities si_hw ON si_hw.home_track_id = pt.track_id AND si_hw.source = 'huawei'
-                 LEFT JOIN source_identities si_ncm ON si_ncm.home_track_id = pt.track_id AND si_ncm.source = 'netease'
-                 LEFT JOIN source_identities si_dav ON si_dav.home_track_id = pt.track_id AND si_dav.source = 'webdav'
-                 WHERE pt.playlist_id = ?1
-                 ORDER BY pt.position ASC",
-            )?;
-            let pt_rows = pt_stmt.query_map(params![pid], |r| {
-                let tid: String = r.get(0)?;
-                let hw_sid: Option<String> = r.get(1)?;
-                let ncm_sid: Option<String> = r.get(2)?;
-                let dav_sid: Option<String> = r.get(3)?;
-                if let Some(s) = hw_sid {
-                    Ok(format!("hw_{s}"))
-                } else if let Some(s) = ncm_sid {
-                    Ok(format!("ncm_{s}"))
-                } else if dav_sid.is_some() {
-                    Ok(format!("webdav_{tid}"))
-                } else {
-                    Ok(tid)
-                }
-            })?;
-            let tids: Vec<String> = pt_rows.flatten().collect();
-
-            playlists_out.push(json!({
-                "id": pid,
-                "kind": kind,
-                "source": src,
-                "sourcePlaylistId": src_pid,
-                "name": name,
-                "description": desc,
-                "coverUrl": cover,
-                "trackCount": tcount.max(tids.len() as i64),
-                "trackIds": tids,
-            }));
-        }
-
-        Ok(json!({
-            "ok": true,
-            "tableCount": self.table_count().unwrap_or(23),
-            "dbPath": Self::default_db_path().to_string_lossy(),
-            "tracks": tracks_out,
-            "playlists": playlists_out,
-        }))
+    pub fn delete_local_playlist(&self, playlist_id: &str) -> SqlResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.conn
+            .prepare_cached("DELETE FROM playlist_tracks WHERE playlist_id = ?1")?
+            .execute(params![playlist_id])?;
+        self.conn
+            .prepare_cached("DELETE FROM playlists WHERE id = ?1 AND kind = 'local'")?
+            .execute(params![playlist_id])?;
+        tx.commit()?;
+        Ok(())
     }
 }
-

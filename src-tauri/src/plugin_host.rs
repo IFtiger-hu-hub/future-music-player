@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per SOURCE_PLUGIN_PROTOCOL.md
+const MAX_HEADER_COUNT: usize = 32;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
@@ -50,25 +52,43 @@ pub fn write_frame<W: Write>(writer: &mut W, msg: &RpcMessage) -> Result<(), Str
 /// Handles partial reads, multiple frames in a single buffer, and case-insensitive `Content-Length`.
 pub fn read_frame<R: BufRead>(reader: &mut R) -> Result<Option<RpcMessage>, String> {
     let mut content_length: Option<usize> = None;
-    let mut line = String::new();
+    let mut saw_any_header = false;
+    let mut header_count = 0usize;
+    let mut line_buf = Vec::with_capacity(256);
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        line_buf.clear();
+        let n = reader
+            .take(MAX_HEADER_LINE_BYTES as u64)
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|e| e.to_string())?;
         if n == 0 {
-            if content_length.is_none() {
+            if !saw_any_header && content_length.is_none() {
                 return Ok(None); // Clean EOF
             }
             return Err("unexpected EOF while reading frame headers".into());
         }
+        if n >= MAX_HEADER_LINE_BYTES && !line_buf.ends_with(b"\n") {
+            return Err("plugin frame header line exceeds limit".into());
+        }
+        let line = String::from_utf8(line_buf.clone())
+            .map_err(|_| "non-UTF8 header in plugin frame".to_string())?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err("too many headers in plugin frame".into());
+        }
+        saw_any_header = true;
         let Some((name, val)) = trimmed.split_once(':') else {
             return Err("malformed header in plugin frame".into());
         };
         if name.trim().eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("duplicate Content-Length header".into());
+            }
             let parsed: usize = val
                 .trim()
                 .parse()
@@ -85,8 +105,14 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> Result<Option<RpcMessage>, Stri
         return Err("empty JSON-RPC frame body".into());
     }
 
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
+    reader
+        .take(len as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() != len {
+        return Err("unexpected EOF while reading plugin frame body".into());
+    }
 
     let msg: RpcMessage =
         serde_json::from_slice(&body).map_err(|e| format!("invalid JSON-RPC payload: {e}"))?;

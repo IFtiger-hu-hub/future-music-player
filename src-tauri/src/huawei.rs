@@ -7,7 +7,23 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use url::Url;
+
+static HUAWEI_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn huawei_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = HUAWEI_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+    let _ = HUAWEI_HTTP_CLIENT.set(client);
+    Ok(HUAWEI_HTTP_CLIENT.get().expect("client initialized"))
+}
 
 pub const AUTHORIZE_ENDPOINT: &str = "https://oauth-login.platform.hicloud.com/oauth2/v3/authorize";
 pub const TOKEN_ENDPOINT: &str = "https://oauth-login.cloud.huawei.com/oauth2/v3/token";
@@ -43,7 +59,7 @@ impl MusicSession {
 }
 
 pub fn random_url_safe(num_bytes: usize) -> String {
-    let mut bytes = vec![0u8; num_bytes];
+    let mut bytes = vec![0u8; num_bytes.min(1024)];
     rand::thread_rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(&bytes)
 }
@@ -356,11 +372,7 @@ pub async fn exchange_code_for_music_session(
         .extend_pairs(form_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .finish();
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("http client init failed: {e}"))?;
+    let client = huawei_http_client()?;
 
     // Step 1: Exchange OAuth code for Huawei account access_token
     let token_resp = client
@@ -369,7 +381,7 @@ pub async fn exchange_code_for_music_session(
         .body(encoded_form)
         .send()
         .await
-        .map_err(|_| "code exchange network request failed".to_string())?;
+        .map_err(|e| format!("code exchange network request failed: {e}"))?;
 
     if !token_resp.status().is_success() {
         return Err(format!(
@@ -403,7 +415,7 @@ pub async fn exchange_code_for_music_session(
         .json(&serde_json::json!({ "accessToken": access_token }))
         .send()
         .await
-        .map_err(|_| "music exchange network request failed".to_string())?;
+        .map_err(|e| format!("music exchange network request failed: {e}"))?;
 
     if !loginex_resp.status().is_success() {
         return Err(format!(
@@ -452,7 +464,7 @@ pub async fn exchange_code_for_music_session(
     };
 
     // Step 3: Validate session can read favorites
-    validate_music_session(&client, &session).await?;
+    validate_music_session(client, &session).await?;
     Ok(session)
 }
 
@@ -476,7 +488,7 @@ pub async fn validate_music_session(
         }))
         .send()
         .await
-        .map_err(|_| "session validation network request failed".to_string())?;
+        .map_err(|e| format!("session validation network request failed: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -614,18 +626,14 @@ fn parse_provider_track_item(item: &serde_json::Value) -> Option<crate::db::Sour
 pub async fn fetch_huawei_account_assets(
     session: &MusicSession,
 ) -> Result<HuaweiSyncSnapshot, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = huawei_http_client()?;
 
     let mut favorite_tracks = Vec::new();
     let mut seen_track_ids = std::collections::HashSet::new();
     let limit = 50usize;
     let mut start = 0usize;
 
-    while start < 100_000 {
+    while start < 5_000 {
         let auth = build_music_digest_header(&session.token, &now_iso8601_utc())?;
         let resp = client
             .post(format!(
@@ -642,7 +650,7 @@ pub async fn fetch_huawei_account_assets(
             }))
             .send()
             .await
-            .map_err(|_| "favorites pagination network request failed".to_string())?;
+            .map_err(|e| format!("favorites pagination network request failed: {e}"))?;
 
         if !resp.status().is_success() {
             return Err(format!("favorites failed (HTTP {})", resp.status().as_u16()));
@@ -735,6 +743,17 @@ pub async fn fetch_huawei_account_assets(
                                 .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
                         })
                         .unwrap_or(0) as usize;
+                    let mut cover_url = String::new();
+                    if let Some(pic) = p.get("picture") {
+                        for k in ["bigImgURL", "middleImgURL", "smallImgURL"] {
+                            if let Some(u) = pic.get(k).and_then(|v| v.as_str()) {
+                                if is_safe_resource_url(u) {
+                                    cover_url = u.to_string();
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if !id.is_empty() && !title.is_empty() {
                         playlists.push(HuaweiPlaylistSummary {
                             id,
@@ -745,7 +764,7 @@ pub async fn fetch_huawei_account_assets(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                            cover_url: String::new(),
+                            cover_url,
                             count,
                         });
                     }

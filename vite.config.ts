@@ -13,6 +13,27 @@ export default defineConfig(async () => ({
     environment: 'jsdom',
     globals: true,
   },
+  build: {
+    target: 'es2022',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('node_modules/motion')) {
+            return 'vendor-motion';
+          }
+          if (id.includes('node_modules/lucide-react')) {
+            return 'vendor-icons';
+          }
+          if (id.includes('node_modules/@tauri-apps')) {
+            return 'vendor-tauri';
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,
@@ -29,4 +50,3 @@ export default defineConfig(async () => ({
     },
   },
 }));
-

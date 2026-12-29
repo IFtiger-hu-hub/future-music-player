@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render } from '@testing-library/react';
 import { stepVinylSpin, useVinylSpin } from '../utils/useVinylSpin';
@@ -93,28 +93,37 @@ describe('useVinylSpin', () => {
     return match ? Number(match[1]) : NaN;
   }
 
-  const Probe: React.FC<{ active: boolean }> = ({ active }) => {
+  const Probe: React.FC<{
+    active: boolean;
+    onAngleRead?: (ref: React.MutableRefObject<number>) => void;
+  }> = ({ active, onAngleRead }) => {
+    const sharedAngleRef = useRef(0);
     const ref = useVinylSpin<HTMLDivElement>(active, {
       durationSec: 24,
       rampSeconds: 0.35,
+      sharedAngleRef,
     });
+    onAngleRead?.(sharedAngleRef);
     return <div data-testid="disc" ref={ref} />;
   };
 
-  it('starts rotating when transitioning from paused to running and preserves angle on pause', () => {
-    const { getByTestId, rerender } = render(<Probe active={false} />);
+  it('starts rotating when transitioning from paused to running, preserves angle on pause, and resumes with zero jitter', () => {
+    let angleMirror: React.MutableRefObject<number> = { current: 0 };
+    const { getByTestId, rerender } = render(
+      <Probe active={false} onAngleRead={(r) => (angleMirror = r)} />
+    );
     const disc = getByTestId('disc');
 
     expect(disc.style.transform).toBe('rotate(0.000deg)');
     expect(callbacks.size).toBe(0);
 
-    // Transition paused -> running (the exact WebKitGTK failure case)
-    rerender(<Probe active={true} />);
+    // Transition paused -> running
+    rerender(<Probe active={true} onAngleRead={(r) => (angleMirror = r)} />);
     expect(callbacks.size).toBe(1);
 
     let ts = 1000;
     for (let i = 0; i < 30; i++) {
-      ts += 32; // ~31fps frames
+      ts += 32;
       flushFrame(ts);
     }
 
@@ -122,8 +131,8 @@ describe('useVinylSpin', () => {
     expect(rotatedAngle).toBeGreaterThan(5);
     expect(callbacks.size).toBe(1);
 
-    // Pause: should coast smoothly and then stop scheduling rAF while preserving angle
-    rerender(<Probe active={false} />);
+    // Pause: coast smoothly to 0 deg/s and stop scheduling rAF (0 idle CPU)
+    rerender(<Probe active={false} onAngleRead={(r) => (angleMirror = r)} />);
     for (let i = 0; i < 20; i++) {
       if (callbacks.size === 0) break;
       ts += 32;
@@ -133,5 +142,14 @@ describe('useVinylSpin', () => {
     const settledAngle = parseRotateDeg(disc.style.transform);
     expect(settledAngle).toBeGreaterThan(rotatedAngle);
     expect(callbacks.size).toBe(0);
+    expect(angleMirror.current).toBeCloseTo(settledAngle, 2);
+
+    // Resume after pause: first frame must continue forward monotonically without snapping back to 0
+    rerender(<Probe active={true} onAngleRead={(r) => (angleMirror = r)} />);
+    ts += 16;
+    flushFrame(ts);
+    const firstResumeAngle = parseRotateDeg(disc.style.transform);
+    expect(firstResumeAngle).toBeGreaterThanOrEqual(settledAngle);
+    expect(firstResumeAngle - settledAngle).toBeLessThan(1);
   });
 });

@@ -31,7 +31,9 @@ CREATE TABLE tracks (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
-CREATE INDEX idx_tracks_candidates ON tracks(norm_title,version_key)
+CREATE INDEX idx_tracks_candidates ON tracks(norm_title,version_key,norm_artists)
+  WHERE merged_into IS NULL;
+CREATE INDEX idx_tracks_active_updated ON tracks(updated_at DESC)
   WHERE merged_into IS NULL;
 CREATE INDEX idx_tracks_parent ON tracks(merged_into) WHERE merged_into IS NOT NULL;
 CREATE TABLE track_artists (
@@ -77,6 +79,7 @@ CREATE TABLE source_identities (
   UNIQUE(source,source_track_id)
 );
 CREATE INDEX idx_identity_home ON source_identities(home_track_id,import_seq,id);
+CREATE INDEX idx_identity_source_track_id ON source_identities(source_track_id);
 
 CREATE TABLE source_bindings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,7 +97,7 @@ CREATE TABLE source_bindings (
 CREATE INDEX idx_binding_account ON source_bindings(account_id,identity_id);
 CREATE TABLE binding_origins (
   binding_id INTEGER NOT NULL,
-  origin_kind TEXT NOT NULL CHECK(origin_kind IN ('favorites','playlist','local','legacy')),
+  origin_kind TEXT NOT NULL CHECK(origin_kind IN ('favorites','playlist','local','webdav','legacy')),
   origin_key TEXT NOT NULL,
   active INTEGER NOT NULL CHECK(active IN (0,1)),
   last_seen_run TEXT,

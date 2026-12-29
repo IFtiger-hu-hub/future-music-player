@@ -29,6 +29,7 @@ const MAX_DT_SEC = 0.05;
 const STOP_EPSILON = 0.001;
 
 function normalizeAngle(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
   return ((deg % 360) + 360) % 360;
 }
 
@@ -41,27 +42,35 @@ export function stepVinylSpin(
   dtSec: number,
   config?: VinylSpinConfig
 ): VinylSpinPhysicsState {
-  const targetSpeed = config?.targetSpeedDegPerSec ?? DEFAULT_TARGET_SPEED;
+  const safeAngle = Number.isFinite(state.angleDeg) ? state.angleDeg : 0;
+  const safeVelocity = Number.isFinite(state.velocityDegPerSec)
+    ? state.velocityDegPerSec
+    : 0;
+  const targetSpeed =
+    typeof config?.targetSpeedDegPerSec === 'number' &&
+    Number.isFinite(config.targetSpeedDegPerSec)
+      ? config.targetSpeedDegPerSec
+      : DEFAULT_TARGET_SPEED;
   const rampSeconds = Math.max(0.05, config?.rampSeconds ?? DEFAULT_RAMP_SECONDS);
-  const dt = Math.max(0, Math.min(MAX_DT_SEC, dtSec));
+  const dt = Number.isFinite(dtSec) ? Math.max(0, Math.min(MAX_DT_SEC, dtSec)) : 0;
 
   if (dt === 0) {
-    return state;
+    return { angleDeg: normalizeAngle(safeAngle), velocityDegPerSec: safeVelocity };
   }
 
-  const accel = targetSpeed / rampSeconds;
+  const accelMag = Math.max(0.001, Math.abs(targetSpeed) / rampSeconds);
   const desired = active ? targetSpeed : 0;
   let nextVelocity: number;
 
-  if (state.velocityDegPerSec < desired) {
-    nextVelocity = Math.min(desired, state.velocityDegPerSec + accel * dt);
-  } else if (state.velocityDegPerSec > desired) {
-    nextVelocity = Math.max(desired, state.velocityDegPerSec - accel * dt);
+  if (safeVelocity < desired) {
+    nextVelocity = Math.min(desired, safeVelocity + accelMag * dt);
+  } else if (safeVelocity > desired) {
+    nextVelocity = Math.max(desired, safeVelocity - accelMag * dt);
   } else {
     nextVelocity = desired;
   }
 
-  const nextAngle = normalizeAngle(state.angleDeg + nextVelocity * dt);
+  const nextAngle = normalizeAngle(safeAngle + nextVelocity * dt);
   return {
     angleDeg: nextAngle,
     velocityDegPerSec: nextVelocity,
@@ -89,8 +98,17 @@ export function useVinylSpin<T extends HTMLElement>(
   const activeRef = useRef(active);
   activeRef.current = active;
 
+  const durationSecRef = useRef(durationSec);
+  durationSecRef.current = durationSec;
+
+  const rampSecondsRef = useRef(rampSeconds);
+  rampSecondsRef.current = rampSeconds;
+
   const sharedAngleMirrorRef = useRef(sharedAngleRef);
   sharedAngleMirrorRef.current = sharedAngleRef;
+
+  const rafIdRef = useRef<number | null>(null);
+  const lastTsRef = useRef<number | null>(null);
 
   const applyAngle = (deg: number) => {
     const normalized = normalizeAngle(deg);
@@ -103,7 +121,7 @@ export function useVinylSpin<T extends HTMLElement>(
   };
 
   useEffect(() => {
-    if (!activeRef.current && physicsRef.current.velocityDegPerSec <= STOP_EPSILON) {
+    if (!activeRef.current && Math.abs(physicsRef.current.velocityDegPerSec) <= STOP_EPSILON) {
       physicsRef.current = {
         angleDeg: normalizeAngle(initialAngleDeg),
         velocityDegPerSec: 0,
@@ -112,50 +130,73 @@ export function useVinylSpin<T extends HTMLElement>(
     applyAngle(physicsRef.current.angleDeg);
   }, [initialAngleDeg]);
 
-  useEffect(() => {
-    const targetSpeedDegPerSec = 360 / Math.max(1, durationSec);
-
-    if (!active && physicsRef.current.velocityDegPerSec <= STOP_EPSILON) {
-      physicsRef.current = {
-        angleDeg: physicsRef.current.angleDeg,
-        velocityDegPerSec: 0,
-      };
-      applyAngle(physicsRef.current.angleDeg);
-      return;
+  const stopLoop = () => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
     }
+    lastTsRef.current = null;
+  };
 
-    let rafId = 0;
-    let lastTs: number | null = null;
-    let cancelled = false;
+  const ensureLoopRunning = () => {
+    if (rafIdRef.current !== null) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
 
     const tick = (ts: number) => {
-      if (cancelled) return;
-      const dtSec = lastTs === null ? 1 / 60 : (ts - lastTs) / 1000;
-      lastTs = ts;
+      rafIdRef.current = null;
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastTsRef.current = null;
+        return;
+      }
+      const dtSec =
+        lastTsRef.current === null ? 1 / 60 : (ts - lastTsRef.current) / 1000;
+      lastTsRef.current = ts;
 
+      const targetSpeedDegPerSec = 360 / Math.max(1, durationSecRef.current);
       const next = stepVinylSpin(physicsRef.current, activeRef.current, dtSec, {
         targetSpeedDegPerSec,
-        rampSeconds,
+        rampSeconds: rampSecondsRef.current,
       });
       physicsRef.current = next;
       applyAngle(next.angleDeg);
 
-      if (activeRef.current || next.velocityDegPerSec > STOP_EPSILON) {
-        rafId = window.requestAnimationFrame(tick);
+      if (activeRef.current || Math.abs(next.velocityDegPerSec) > STOP_EPSILON) {
+        rafIdRef.current = window.requestAnimationFrame(tick);
       } else {
         physicsRef.current = {
           angleDeg: next.angleDeg,
           velocityDegPerSec: 0,
         };
+        lastTsRef.current = null;
       }
     };
 
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(rafId);
-    };
+    rafIdRef.current = window.requestAnimationFrame(tick);
+  };
+
+  useEffect(() => {
+    if (active || Math.abs(physicsRef.current.velocityDegPerSec) > STOP_EPSILON) {
+      ensureLoopRunning();
+    } else {
+      applyAngle(physicsRef.current.angleDeg);
+    }
   }, [active, durationSec, rampSeconds]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return () => stopLoop();
+    const onVisibility = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else if (activeRef.current || Math.abs(physicsRef.current.velocityDegPerSec) > STOP_EPSILON) {
+        ensureLoopRunning();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      stopLoop();
+    };
+  }, []);
 
   return elRef;
 }

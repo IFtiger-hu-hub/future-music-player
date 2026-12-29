@@ -7,9 +7,6 @@ fn main() {
     // hardware acceleration without the 240MB static WKFastMalloc reservation.
     #[cfg(target_os = "linux")]
     {
-        // Ensure DMA-BUF GPU renderer and hardware compositing mode are never disabled
-        std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER");
-        std::env::remove_var("WEBKIT_DISABLE_COMPOSITING_MODE");
         for (k, v) in [
             ("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "0"),
             ("WEBKIT_SKIA_GPU_PAINTING_THREADS", "4"),

@@ -55,6 +55,19 @@ export interface SourceBinding {
   quality: AudioQuality;
   formatLabel: string;
   streamUrl?: string;
+  isVip?: boolean;
+  isTrial?: boolean;
+}
+
+export interface FallbackResolutionInfo {
+  trackId: string;
+  fromSource: SourceId;
+  toSource: SourceId;
+  reason: 'vip_restricted' | 'trial_preview' | 'stream_unavailable';
+  formatLabel: string;
+  quality: AudioQuality;
+  matchScore?: number;
+  resolvedAt: number;
 }
 
 export interface LyricWord {

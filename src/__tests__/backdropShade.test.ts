@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  contrastRatioAgainstWhite,
   deriveSleevePalette,
+  formatRgbAlpha,
   parseHexRgb,
   pickAccent,
   relativeLuma,
@@ -41,13 +43,14 @@ describe('backdrop shade', () => {
     expect(parseHexRgb('invalid')).toBeNull();
   });
 
-  it('derives a rich dark sleeve palette with high white-text contrast from chromatic covers', () => {
+  it('derives a rich dark sleeve palette with high WCAG white-text contrast from chromatic covers', () => {
     const crimsonSleeve = deriveSleevePalette({ r: 230, g: 35, b: 68 });
     const crimsonBase = parseHexRgb(crimsonSleeve.baseHex)!;
     const crimsonLuma = relativeLuma(crimsonBase.r, crimsonBase.g, crimsonBase.b);
     expect(crimsonBase.r).toBeGreaterThan(crimsonBase.g + 25);
     expect(crimsonLuma).toBeGreaterThanOrEqual(34);
     expect(crimsonLuma).toBeLessThanOrEqual(86);
+    expect(contrastRatioAgainstWhite(crimsonBase)).toBeGreaterThan(7);
 
     const tealSleeve = deriveSleevePalette(teal);
     const tealBase = parseHexRgb(tealSleeve.baseHex)!;
@@ -55,6 +58,7 @@ describe('backdrop shade', () => {
     expect(tealBase.g).toBeGreaterThan(tealBase.r + 20);
     expect(tealLuma).toBeGreaterThanOrEqual(34);
     expect(tealLuma).toBeLessThanOrEqual(86);
+    expect(contrastRatioAgainstWhite(tealBase)).toBeGreaterThan(6);
   });
 
   it('falls back to a matte charcoal sleeve for near-grayscale covers', () => {
@@ -63,5 +67,14 @@ describe('backdrop shade', () => {
       deepHex: '#15161B',
       accentHex: '#E5E7EB',
     });
+  });
+
+  it('formats clamped rgba CSS strings cleanly', () => {
+    expect(formatRgbAlpha({ r: 250.4, g: 45, b: 72 }, 0.45)).toBe(
+      'rgba(250, 45, 72, 0.45)'
+    );
+    expect(formatRgbAlpha({ r: -5, g: 300, b: 10 }, 2)).toBe(
+      'rgba(0, 255, 10, 1)'
+    );
   });
 });

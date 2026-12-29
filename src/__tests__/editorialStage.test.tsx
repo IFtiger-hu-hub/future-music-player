@@ -1,8 +1,16 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { computeSimilarTracks } from '../components/EditorialStageView';
+import {
+  buildAcousticSignalChain,
+  computeSimilarTracks,
+} from '../components/EditorialStageView';
 import { AmbientLyricStage } from '../components/AmbientLyricStage';
+import {
+  FloatingPlayerBar,
+  resolveTransportSignalMeta,
+} from '../components/FloatingPlayerBar';
+import { PlayQueueDrawer } from '../components/PlayQueueDrawer';
 import { SettingsView } from '../views/SettingsView';
 import { usePlayerStore } from '../store/usePlayerStore';
 import { INITIAL_PLAYLISTS, INITIAL_TRACKS } from '../data/mockMusicData';
@@ -35,10 +43,13 @@ function makeTrack(overrides: Partial<CanonicalTrack>): CanonicalTrack {
   };
 }
 
-describe('Editorial Stage View & Settings Sync', () => {
+describe('Editorial Stage View, Transport Signal Path & Virtualized Queue', () => {
   beforeEach(() => {
     if (typeof HTMLElement !== 'undefined') {
       HTMLElement.prototype.scrollTo = vi.fn();
+    }
+    if (typeof HTMLMediaElement !== 'undefined') {
+      HTMLMediaElement.prototype.pause = vi.fn();
     }
     const storeMap = new Map<string, string>();
     Object.defineProperty(window, 'localStorage', {
@@ -52,6 +63,7 @@ describe('Editorial Stage View & Settings Sync', () => {
     });
     usePlayerStore.setState({
       isStageOpen: false,
+      isPlayQueueOpen: false,
       stageLayoutMode: 'combo',
       currentTrack: INITIAL_TRACKS[0],
       tracks: INITIAL_TRACKS,
@@ -139,7 +151,41 @@ describe('Editorial Stage View & Settings Sync', () => {
     expect(results[1].reason).toBe('同歌单');
   });
 
-  it('renders EditorialStageView when stageLayoutMode is editorial and switches sub-tabs', () => {
+  it('resolves codec & authorized NetEase fallback signal badges accurately', () => {
+    const fallbackTrack = makeTrack({
+      id: 'ncm_vip_song',
+      bindings: [
+        {
+          source: 'netease',
+          sourceTrackId: '19001',
+          access: 'preview',
+          quality: 'standard',
+          formatLabel: '30s 试听',
+        },
+        {
+          source: 'huawei',
+          sourceTrackId: 'hw_lossless_1',
+          access: 'full',
+          quality: 'hires',
+          formatLabel: 'FLAC 24-bit',
+        },
+      ],
+    });
+
+    const resolved = resolveTransportSignalMeta(fallbackTrack, 'huawei');
+    expect(resolved.isFallback).toBe(true);
+    expect(resolved.isLossless).toBe(true);
+    expect(resolved.codecLabel).toBe('FLAC 24-bit');
+    expect(resolved.sourceBadge).toContain('网易云·音源回退');
+    expect(resolved.sourceBadge).toContain('华为VIP');
+
+    const chain = buildAcousticSignalChain(fallbackTrack, 'huawei', 'harman');
+    expect(chain.bitrateNode).toBe('FLAC 24-bit');
+    expect(chain.eqNode).toContain('10-Band EQ');
+    expect(chain.outputNode).toContain('32-bit Float');
+  });
+
+  it('renders EditorialStageView with acoustic signal path badge and switches sub-tabs', () => {
     const queuedTrack = INITIAL_TRACKS[1] || INITIAL_TRACKS[0];
     usePlayerStore.setState({
       isStageOpen: true,
@@ -152,6 +198,7 @@ describe('Editorial Stage View & Settings Sync', () => {
     expect(screen.getByRole('button', { name: '正在播放' })).toBeTruthy();
     expect(screen.getByRole('button', { name: /播放队列/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: '相似歌曲' })).toBeTruthy();
+    expect(screen.getByText(/10-Band EQ/)).toBeTruthy();
 
     // Switch to Queue tab
     fireEvent.click(screen.getByRole('button', { name: /播放队列/ }));
@@ -161,7 +208,7 @@ describe('Editorial Stage View & Settings Sync', () => {
     fireEvent.click(screen.getByRole('button', { name: '相似歌曲' }));
     expect(screen.getByText(/根据歌手、歌单与专辑关联推荐/)).toBeTruthy();
 
-    // Switch back to combo mode (existing mode stays intact)
+    // Switch back to combo mode
     fireEvent.click(screen.getByRole('button', { name: '默认组合' }));
     expect(usePlayerStore.getState().stageLayoutMode).toBe('combo');
     expect(screen.queryByRole('button', { name: '相似歌曲' })).toBeNull();
@@ -182,5 +229,56 @@ describe('Editorial Stage View & Settings Sync', () => {
     fireEvent.click(vinylBtn);
 
     expect(usePlayerStore.getState().stageLayoutMode).toBe('vinyl');
+  });
+
+  it('virtualizes PlayQueueDrawer so a 1,200-track queue mounts only a bounded window of DOM rows', () => {
+    const bigQueue: CanonicalTrack[] = Array.from({ length: 1200 }, (_, i) =>
+      makeTrack({
+        id: `trk_q_${i}`,
+        title: `Virtualized Track #${i + 1}`,
+      })
+    );
+    usePlayerStore.setState({
+      isPlayQueueOpen: true,
+      playQueue: bigQueue,
+      currentTrack: bigQueue[0],
+    });
+
+    const { container } = render(<PlayQueueDrawer />);
+    expect(screen.getByRole('dialog', { name: '播放队列' })).toBeTruthy();
+    expect(screen.getByText('Virtualized Track #1')).toBeTruthy();
+    expect(screen.queryByText('Virtualized Track #900')).toBeNull();
+
+    // Verify rendered virtual rows stay strictly bounded (< 35 rows out of 1,200)
+    const renderedImages = container.querySelectorAll('img');
+    expect(renderedImages.length).toBeGreaterThan(5);
+    expect(renderedImages.length).toBeLessThan(35);
+  });
+
+  it('renders tactile FloatingPlayerBar with GPU scaleX progress rail and quick toggles', () => {
+    usePlayerStore.setState({
+      isStageOpen: false,
+      currentTimeMs: 60000,
+    });
+
+    render(<FloatingPlayerBar />);
+    expect(screen.getByRole('region', { name: '播放控制坞' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '10 段参量均衡器' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '播放队列' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '桌面歌词' })).toBeTruthy();
+  });
+
+  it('keeps the active word-timed lyric line luminous pure white when paused at 0:00', () => {
+    usePlayerStore.setState({
+      isStageOpen: true,
+      stageLayoutMode: 'combo',
+      isPlaying: false,
+      currentTimeMs: 0,
+      currentTrack: INITIAL_TRACKS[0],
+    });
+
+    render(<AmbientLyricStage />);
+    const activeEl = screen.getByText(INITIAL_TRACKS[0].lyrics[0].text);
+    expect(activeEl.className).toContain('!text-white');
   });
 });

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for Future Music desktop window, OS desktop lyric window, and OAuth popup",
-  "windows": ["*"],
+  "windows": ["main", "desktop-lyric"],
   "permissions": [
     "core:default",
     "core:event:default",

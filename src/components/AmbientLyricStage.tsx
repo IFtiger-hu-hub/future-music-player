@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState, useCallback, memo } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo, memo } from 'react';
+import { motion } from 'motion/react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   ChevronDown,
@@ -10,8 +11,10 @@ import {
   Heart,
   Repeat,
   Repeat1,
+  RotateCcw,
   Shuffle,
   Volume2,
+  VolumeX,
   Disc3,
   Lock,
   Unlock,
@@ -20,6 +23,8 @@ import {
   AlignCenter,
   LayoutGrid,
   BookOpen,
+  ListMusic,
+  Check,
 } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
 import {
@@ -42,14 +47,19 @@ import {
   computeGlyphKaraokeState,
   findActiveLyricIndex,
 } from '../utils/lyricUtils';
-import { formatDuration } from './TrackTable';
+import {
+  formatTransportTime,
+  resolveTransportSignalMeta,
+} from './FloatingPlayerBar';
 import { useVinylSpin } from '../utils/useVinylSpin';
 
+const MAX_PREBAKED_CACHE = 24;
+
 const SOURCE_LABELS: Record<SourceId, string> = {
-  huawei: '华为音乐',
-  local: '本地母带',
-  netease: '网易云',
-  webdav: 'WebDAV 云盘',
+  huawei: '华为音乐 VIP',
+  local: '本地曲库',
+  netease: '网易云音乐',
+  webdav: 'WebDAV 私有云',
 };
 
 export type { StageLayoutMode };
@@ -66,8 +76,59 @@ export const LAYOUT_MODES: Array<{
 ];
 
 /**
- * Fast 3-pass separable horizontal + vertical box blur (converges to a true Gaussian blur)
- * on an ImageData buffer of size `w x h`. Runs in ~0.8ms once per track change.
+ * Critically-damped spring auto-scroll for lyric stage containers.
+ */
+function animateStageSpringScroll(
+  container: HTMLElement,
+  targetTop: number,
+  rafRef: React.MutableRefObject<number | null>
+): void {
+  if (rafRef.current !== null) {
+    window.cancelAnimationFrame(rafRef.current);
+    rafRef.current = null;
+  }
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  const clampedTarget = Math.max(0, Math.min(maxScroll, targetTop));
+
+  if (
+    typeof window === 'undefined' ||
+    Math.abs(container.scrollTop - clampedTarget) < 1.5
+  ) {
+    container.scrollTop = clampedTarget;
+    return;
+  }
+
+  let velocity = 0;
+  let lastTs: number | null = null;
+  const stiffness = 175;
+  const damping = 26;
+
+  const step = (ts: number) => {
+    const dt =
+      lastTs === null
+        ? 1 / 60
+        : Math.min(0.04, Math.max(0.001, (ts - lastTs) / 1000));
+    lastTs = ts;
+    const curr = container.scrollTop;
+    const disp = curr - clampedTarget;
+    const accel = -stiffness * disp - damping * velocity;
+    velocity += accel * dt;
+    const next = curr + velocity * dt;
+
+    if (Math.abs(clampedTarget - next) < 0.8 && Math.abs(velocity) < 6) {
+      container.scrollTop = clampedTarget;
+      rafRef.current = null;
+      return;
+    }
+    container.scrollTop = next;
+    rafRef.current = window.requestAnimationFrame(step);
+  };
+
+  rafRef.current = window.requestAnimationFrame(step);
+}
+
+/**
+ * Fast 3-pass separable horizontal + vertical box blur on a 160x100 ImageData buffer.
  */
 function gaussianBlurImageData(
   data: Uint8ClampedArray,
@@ -153,6 +214,26 @@ interface PrebakedCoverResult {
 const prebakedCache = new Map<string, PrebakedCoverResult>();
 const inflightPrebakeMap = new Map<string, Promise<PrebakedCoverResult | null>>();
 
+function getPrebakedCacheEntry(key: string): PrebakedCoverResult | undefined {
+  const entry = prebakedCache.get(key);
+  if (!entry) return undefined;
+  prebakedCache.delete(key);
+  prebakedCache.set(key, entry);
+  return entry;
+}
+
+function setPrebakedCacheEntry(key: string, entry: PrebakedCoverResult): void {
+  if (prebakedCache.has(key)) {
+    prebakedCache.delete(key);
+  }
+  prebakedCache.set(key, entry);
+  while (prebakedCache.size > MAX_PREBAKED_CACHE) {
+    const oldestKey = prebakedCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    prebakedCache.delete(oldestKey);
+  }
+}
+
 function bakeCoverFromImage(
   coverUrl: string,
   img: HTMLImageElement
@@ -160,9 +241,6 @@ function bakeCoverFromImage(
   try {
     const sw = img.naturalWidth || 300;
     const sh = img.naturalHeight || 300;
-
-    // 160x100 offscreen buffer: 2.25x faster than 240x150 (~0.3ms CPU time)
-    // and visually indistinguishable once Gaussian-blurred!
     const w = 160;
     const h = 100;
     const baseCanvas = document.createElement('canvas');
@@ -202,7 +280,7 @@ function bakeCoverFromImage(
     const baseUrl = baseCanvas.toDataURL('image/jpeg', 0.85);
     const glowColor = glowCss(accent);
     const entry = { baseUrl, glowColor, accentRgb: accent };
-    prebakedCache.set(coverUrl, entry);
+    setPrebakedCacheEntry(coverUrl, entry);
     return entry;
   } catch {
     return null;
@@ -211,7 +289,7 @@ function bakeCoverFromImage(
 
 function prebakeCoverAsync(coverUrl: string): Promise<PrebakedCoverResult | null> {
   if (!coverUrl) return Promise.resolve(null);
-  const cached = prebakedCache.get(coverUrl);
+  const cached = getPrebakedCacheEntry(coverUrl);
   if (cached) return Promise.resolve(cached);
   const existing = inflightPrebakeMap.get(coverUrl);
   if (existing) return existing;
@@ -263,28 +341,38 @@ interface CrossfadingBackdropState {
   glowColor: string;
   accentRgb: Rgb | null;
   transitionKey: number;
+  isCrossfading: boolean;
 }
 
-/**
- * Dual-buffer crossfading cover backdrop:
- * - Never blocks the main thread or applies `filter: blur()` on a 1920x1080 DOM node.
- * - Retains the previous song's blurred texture until the new song's 160x100 texture is ready,
- *   then smoothly crossfades (`opacity: 0 -> 0.92` over 680ms) on the GPU compositor!
- */
 function useCrossfadingCoverBackdrop(coverUrl: string): CrossfadingBackdropState {
   const [state, setState] = useState<CrossfadingBackdropState>(() => {
-    const initial = prebakedCache.get(coverUrl);
+    const initial = coverUrl ? getPrebakedCacheEntry(coverUrl) : undefined;
     return {
       prevBaseUrl: '',
       activeBaseUrl: initial?.baseUrl || '',
       glowColor: initial?.glowColor || 'rgba(250,45,72,0.22)',
       accentRgb: initial?.accentRgb || null,
       transitionKey: 0,
+      isCrossfading: false,
     };
   });
 
   useEffect(() => {
-    if (!coverUrl) return;
+    if (!coverUrl) {
+      setState((prev) =>
+        prev.activeBaseUrl || prev.prevBaseUrl
+          ? {
+              prevBaseUrl: '',
+              activeBaseUrl: '',
+              glowColor: 'rgba(250,45,72,0.22)',
+              accentRgb: null,
+              transitionKey: prev.transitionKey + 1,
+              isCrossfading: false,
+            }
+          : prev
+      );
+      return;
+    }
     let cancelled = false;
     let cleanupTimer: number | null = null;
 
@@ -298,23 +386,42 @@ function useCrossfadingCoverBackdrop(coverUrl: string): CrossfadingBackdropState
           glowColor: entry.glowColor,
           accentRgb: entry.accentRgb,
           transitionKey: prev.transitionKey + 1,
+          isCrossfading: true,
         };
       });
       cleanupTimer = window.setTimeout(() => {
         if (!cancelled) {
           setState((prev) =>
-            prev.prevBaseUrl ? { ...prev, prevBaseUrl: '' } : prev
+            prev.prevBaseUrl || prev.isCrossfading
+              ? { ...prev, prevBaseUrl: '', isCrossfading: false }
+              : prev
           );
         }
       }, 720);
     };
 
-    const cached = prebakedCache.get(coverUrl);
+    const cached = getPrebakedCacheEntry(coverUrl);
     if (cached) {
       applyEntry(cached);
     } else {
       void prebakeCoverAsync(coverUrl).then((entry) => {
-        if (entry) applyEntry(entry);
+        if (cancelled) return;
+        if (entry) {
+          applyEntry(entry);
+        } else {
+          setState((prev) =>
+            prev.activeBaseUrl || prev.prevBaseUrl
+              ? {
+                  prevBaseUrl: '',
+                  activeBaseUrl: '',
+                  glowColor: 'rgba(250,45,72,0.22)',
+                  accentRgb: null,
+                  transitionKey: prev.transitionKey + 1,
+                  isCrossfading: false,
+                }
+              : prev
+          );
+        }
       });
     }
 
@@ -330,84 +437,139 @@ function useCrossfadingCoverBackdrop(coverUrl: string): CrossfadingBackdropState
 }
 
 /**
- * Sleek custom interactive progress / volume bar (replaces ugly browser native `<input type="range">`).
+ * GPU-Composited Razor-Thin Slider (`3px` resting -> `5px` hover, `scaleX` fill).
  */
 const SleekProgressBar: React.FC<{
   percent: number;
   onChangePercent: (pct: number) => void;
   heightClass?: string;
-}> = memo(({ percent, onChangePercent, heightClass = 'h-1 group-hover:h-1.5' }) => {
-  const barRef = useRef<HTMLDivElement | null>(null);
-  const [dragging, setDragging] = useState(false);
+  ariaLabel?: string;
+  formatPreviewLabel?: (pct: number) => string;
+}> = memo(
+  ({
+    percent,
+    onChangePercent,
+    heightClass = 'h-[3px] group-hover/bar:h-[5px]',
+    ariaLabel = '滑块',
+    formatPreviewLabel,
+  }) => {
+    const barRef = useRef<HTMLDivElement | null>(null);
+    const tooltipRef = useRef<HTMLDivElement | null>(null);
+    const tooltipTextRef = useRef<HTMLSpanElement | null>(null);
+    const [dragPct, setDragPct] = useState<number | null>(null);
 
-  const updateFromClientX = useCallback(
-    (clientX: number) => {
+    const calcMetrics = useCallback((clientX: number) => {
       const el = barRef.current;
-      if (!el) return;
+      if (!el) return { pct: 0, localX: 0 };
       const rect = el.getBoundingClientRect();
-      const ratio = Math.max(
-        0,
-        Math.min(1, (clientX - rect.left) / Math.max(1, rect.width))
-      );
-      onChangePercent(ratio * 100);
-    },
-    [onChangePercent]
-  );
+      const width = Math.max(1, rect.width);
+      const rawX = clientX - rect.left;
+      const ratio = Math.max(0, Math.min(1, rawX / width));
+      return {
+        pct: ratio * 100,
+        localX: Math.max(18, Math.min(width - 18, rawX)),
+      };
+    }, []);
 
-  useEffect(() => {
-    if (!dragging) return;
-    const onMove = (e: MouseEvent) => updateFromClientX(e.clientX);
-    const onUp = () => setDragging(false);
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-  }, [dragging, updateFromClientX]);
+    const updatePreview = useCallback(
+      (clientX: number) => {
+        const { pct, localX } = calcMetrics(clientX);
+        if (formatPreviewLabel && tooltipRef.current && tooltipTextRef.current) {
+          tooltipRef.current.style.transform = `translate3d(${localX.toFixed(1)}px, 0, 0) translateX(-50%)`;
+          tooltipTextRef.current.textContent = formatPreviewLabel(pct);
+        }
+        return pct;
+      },
+      [calcMetrics, formatPreviewLabel]
+    );
 
-  const clamped = Math.max(0, Math.min(100, percent));
+    const clamped = Math.max(
+      0,
+      Math.min(100, dragPct !== null ? dragPct : percent)
+    );
+    const ratio = clamped / 100;
 
-  return (
-    <div
-      ref={barRef}
-      onMouseDown={(e) => {
-        setDragging(true);
-        updateFromClientX(e.clientX);
-      }}
-      className="w-full py-2 cursor-pointer group flex items-center select-none"
-    >
+    return (
       <div
-        className={`relative w-full ${heightClass} rounded-full bg-white/[0.18] transition-all flex items-center`}
+        ref={barRef}
+        role="slider"
+        tabIndex={0}
+        aria-label={ariaLabel}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(clamped)}
+        onPointerEnter={(e) => updatePreview(e.clientX)}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          const next = updatePreview(e.clientX);
+          setDragPct(next);
+          onChangePercent(next);
+        }}
+        onPointerMove={(e) => {
+          const next = updatePreview(e.clientX);
+          if (dragPct !== null) {
+            setDragPct(next);
+            onChangePercent(next);
+          }
+        }}
+        onPointerUp={() => setDragPct(null)}
+        onPointerCancel={() => setDragPct(null)}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            onChangePercent(Math.min(100, clamped + 2));
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            onChangePercent(Math.max(0, clamped - 2));
+          }
+        }}
+        className="relative w-full py-2 cursor-pointer group/bar flex items-center select-none touch-none focus-visible:outline-none"
       >
+        {formatPreviewLabel && (
+          <div
+            ref={tooltipRef}
+            aria-hidden="true"
+            style={{ willChange: 'transform, opacity' }}
+            className={`pointer-events-none absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/85 border border-white/12 text-[10px] font-mono-tabular tabular-nums !text-white leading-none transition-opacity duration-120 z-30 ${
+              dragPct !== null
+                ? 'opacity-100'
+                : 'opacity-0 group-hover/bar:opacity-100'
+            }`}
+          >
+            <span ref={tooltipTextRef}>0:00</span>
+          </div>
+        )}
+
         <div
-          className="h-full rounded-full bg-white/95"
-          style={{ width: `${clamped}%` }}
-        />
-        <div
-          style={{ left: `${clamped}%` }}
-          className="absolute -translate-x-1/2 w-3 h-3 rounded-full bg-white shadow-[0_2px_8px_rgba(0,0,0,0.45)] opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"
-        />
+          className={`relative w-full ${heightClass} rounded-full bg-white/[0.16] transition-[height] duration-150 overflow-hidden`}
+        >
+          <div
+            style={{
+              transform: `scaleX(${ratio.toFixed(4)})`,
+              transformOrigin: 'left center',
+              willChange: 'transform',
+            }}
+            className="absolute inset-0 rounded-full bg-white"
+          />
+        </div>
       </div>
-    </div>
-  );
-});
+    );
+  }
+);
 
 /**
- * Isolated Scrubber Row component: ONLY this tiny leaf subscribes to `currentTimeMs`
- * quantized to 250ms (4Hz), preventing the rest of the stage (vinyl, 80 lyric rows, background)
- * from re-rendering on playback time ticks!
+ * Isolated Scrubber Row component (5Hz quantized, quiet hairline metadata caption).
  */
 const StageScrubberRow: React.FC<{
   durationSeconds: number;
   seekToMs: (ms: number) => void;
-  showCenterBadge?: boolean;
-}> = memo(({ durationSeconds, seekToMs, showCenterBadge = false }) => {
-  // Quantize to 200ms (5Hz) so scrubber updates smoothly with minimal React renders
-  const quantizedQuarterSec = usePlayerStore((s) =>
+  qualityCaption?: string;
+}> = memo(({ durationSeconds, seekToMs, qualityCaption }) => {
+  const quantizedTick = usePlayerStore((s) =>
     Math.floor(s.currentTimeMs / 200)
   );
-  const currentTimeMs = quantizedQuarterSec * 200;
+  const currentTimeMs = quantizedTick * 200;
   const totalMs = Math.max(1000, durationSeconds * 1000);
   const progressPercent = Math.min(100, (currentTimeMs / totalMs) * 100);
 
@@ -418,36 +580,53 @@ const StageScrubberRow: React.FC<{
     [seekToMs, totalMs]
   );
 
+  const formatPreview = useCallback(
+    (pct: number) =>
+      formatTransportTime(Math.floor(((pct / 100) * totalMs) / 1000)),
+    [totalMs]
+  );
+
   return (
     <div>
       <SleekProgressBar
         percent={progressPercent}
         onChangePercent={handleSeekPct}
+        ariaLabel="播放进度"
+        formatPreviewLabel={formatPreview}
       />
-      <div className="flex items-center justify-between -mt-0.5 text-[11px] font-mono-tabular !text-white/55">
-        <span>{formatDuration(Math.floor(currentTimeMs / 1000))}</span>
-        {showCenterBadge && (
-          <span className="px-2 py-0.2 rounded bg-white/[0.08] text-[10px] !text-white/75">
-            SQ 无损
+      <div className="flex items-center justify-between -mt-0.5 text-[11px] font-mono-tabular tabular-nums !text-white/48">
+        <span>{formatTransportTime(Math.floor(currentTimeMs / 1000))}</span>
+        {qualityCaption && (
+          <span className="text-[10.5px] !text-white/45 tracking-wide">
+            {qualityCaption}
           </span>
         )}
-        <span>{formatDuration(durationSeconds)}</span>
+        <span>{formatTransportTime(durationSeconds)}</span>
       </div>
     </div>
   );
 });
 
 /**
- * Isolated Word-by-Word Karaoke component: ONLY mounted on the SINGLE active lyric line
- * when `line.words` exists. Non-active lines and standard LRC lines NEVER subscribe to `currentTimeMs`!
+ * Isolated Word-by-Word HMRC/TTML Karaoke Sweep:
+ * - Ensures the active lyric line renders in luminous pure white (`#FFFFFF`) when paused
+ *   at the start of a line/track (`0:00`), eliminating the dim gray "all-upcoming" look!
+ * - During active playback, sweeps smoothly from `#FFFFFF` across crisp `rgba(255,255,255,0.56)` upcoming glyphs.
  */
 const ActiveWordKaraokeContent: React.FC<{
   line: LyricLine;
 }> = memo(({ line }) => {
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
   const effectiveTimeMs = usePlayerStore((s) =>
     Math.max(0, s.currentTimeMs + s.lyricOffsetMs)
   );
-  const segments = buildLyricRenderSegments(line);
+  const segments = useMemo(() => buildLyricRenderSegments(line), [line]);
+  const firstWordStartMs = line.words?.[0]?.startMs ?? line.timeMs;
+
+  // When paused before the line's first word sweep begins, render crisp pure white!
+  if (!isPlaying && effectiveTimeMs <= firstWordStartMs) {
+    return <span className="!text-white">{line.text}</span>;
+  }
 
   return (
     <>
@@ -477,7 +656,11 @@ const ActiveWordKaraokeContent: React.FC<{
 
               if (state === 'passed') {
                 return (
-                  <span key={gIdx} className="!text-white">
+                  <span
+                    key={gIdx}
+                    className="inline-block !text-white"
+                    style={{ transform: 'translate3d(0, -0.5px, 0)' }}
+                  >
                     {glyph.text}
                   </span>
                 );
@@ -485,7 +668,10 @@ const ActiveWordKaraokeContent: React.FC<{
 
               if (state === 'upcoming') {
                 return (
-                  <span key={gIdx} style={{ color: 'rgba(255, 255, 255, 0.42)' }}>
+                  <span
+                    key={gIdx}
+                    style={{ color: 'rgba(255, 255, 255, 0.56)' }}
+                  >
                     {glyph.text}
                   </span>
                 );
@@ -498,11 +684,14 @@ const ActiveWordKaraokeContent: React.FC<{
               return (
                 <span
                   key={gIdx}
+                  className="inline-block"
                   style={{
-                    backgroundImage: `linear-gradient(90deg, #FFFFFF 0%, #FFFFFF ${featherStart}%, rgba(255,255,255,0.42) ${featherEnd}%, rgba(255,255,255,0.42) 100%)`,
+                    transform: `translate3d(0, ${(-1.0 * Math.sin(progress * Math.PI)).toFixed(2)}px, 0)`,
+                    backgroundImage: `linear-gradient(90deg, #FFFFFF 0%, #FFFFFF ${featherStart}%, rgba(255,255,255,0.56) ${featherEnd}%, rgba(255,255,255,0.56) 100%)`,
                     WebkitBackgroundClip: 'text',
                     backgroundClip: 'text',
                     color: 'transparent',
+                    willChange: 'transform',
                   }}
                 >
                   {glyph.text}
@@ -523,55 +712,93 @@ const LyricLineText: React.FC<{
   if (isActiveLine && line.words && line.words.length > 0) {
     return <ActiveWordKaraokeContent line={line} />;
   }
-  if (isActiveLine) {
-    return <span className="!text-white">{line.text}</span>;
-  }
-  return <span className="!text-white/90">{line.text}</span>;
+  return <span className="!text-white">{line.text}</span>;
 });
 
+/**
+ * Photorealistic Deep Satin Vinyl LP Platter:
+ * - Deep obsidian-black vinyl (`#070709` -> `#15161C`) with fine concentric micro-grooves,
+ *   outer lead-in bead, track-band separators, and inner deadwax run-out mirror ring.
+ * - Stationary soft anisotropic light sheen overhead while the grooved disc & pressed paper label
+ *   spin beneath via `useVinylSpin` rAF kinematics.
+ */
 const VinylDiscPlatter: React.FC<{
   track: CanonicalTrack;
   spinActive: boolean;
   ringPaddingClass: string;
   initialAngleDeg?: number;
   sharedAngleRef?: React.MutableRefObject<number>;
-}> = memo(({ track, spinActive, ringPaddingClass, initialAngleDeg = 0, sharedAngleRef }) => {
-  const discRef = useVinylSpin<HTMLDivElement>(spinActive, {
-    durationSec: 24,
-    rampSeconds: 0.35,
-    initialAngleDeg,
+}> = memo(
+  ({
+    track,
+    spinActive,
+    ringPaddingClass,
+    initialAngleDeg = 0,
     sharedAngleRef,
-  });
+  }) => {
+    const discRef = useVinylSpin<HTMLDivElement>(spinActive, {
+      durationSec: 24,
+      rampSeconds: 0.35,
+      initialAngleDeg,
+      sharedAngleRef,
+    });
 
-  return (
-    <div className="w-full h-full rounded-full shadow-[0_32px_88px_rgba(0,0,0,0.82)] ring-1 ring-white/15">
-      <div
-        ref={discRef}
-        style={{
-          willChange: 'transform',
-          background:
-            'conic-gradient(from 35deg, #101014 0deg, #26262F 45deg, #101014 95deg, #1F1F27 180deg, #292933 225deg, #101014 280deg, #1B1B22 360deg)',
-        }}
-        className={`w-full h-full rounded-full ${ringPaddingClass} relative flex items-center justify-center`}
-      >
-        <div className="absolute inset-4 rounded-full border border-white/[0.06] pointer-events-none" />
-        <div className="absolute inset-9 rounded-full border border-white/[0.05] pointer-events-none" />
-        <div className="absolute inset-14 rounded-full border border-white/[0.06] pointer-events-none" />
+    return (
+      <div className="relative w-full h-full rounded-full p-[2px] bg-gradient-to-b from-white/16 via-white/[0.04] to-black/80 shadow-[0_38px_96px_rgba(0,0,0,0.85),0_12px_32px_rgba(0,0,0,0.55)]">
+        {/* Rotating Satin Black Grooved LP */}
+        <div
+          ref={discRef}
+          style={{
+            willChange: 'transform',
+            background:
+              'repeating-radial-gradient(circle at center, rgba(255,255,255,0.018) 0px, rgba(255,255,255,0.018) 1px, transparent 1px, transparent 3.8px), conic-gradient(from 28deg, #070709 0deg, #191A22 44deg, #08080B 94deg, #15161D 180deg, #1E2029 224deg, #08080A 278deg, #111217 360deg)',
+          }}
+          className={`w-full h-full rounded-full ${ringPaddingClass} relative flex items-center justify-center`}
+        >
+          {/* Outer Lead-In Lip & Track Banding Rings */}
+          <div className="absolute inset-[6px] rounded-full border border-white/[0.06] pointer-events-none" />
+          <div className="absolute inset-[11%] rounded-full border border-white/[0.04] pointer-events-none" />
+          <div className="absolute inset-[19%] rounded-full border border-white/[0.045] pointer-events-none" />
+          {/* Inner Deadwax Run-Out Band */}
+          <div className="absolute inset-[27.5%] rounded-full border border-white/[0.06] bg-black/25 pointer-events-none" />
 
-        <div className="w-full h-full rounded-full overflow-hidden ring-4 ring-[#0A0A0E] shadow-2xl relative">
-          <img
-            src={track.coverUrl}
-            alt={track.title}
-            draggable={false}
-            decoding="async"
-            className="w-full h-full object-cover select-none pointer-events-none"
-          />
-          <div className="absolute inset-0 m-auto w-5 h-5 rounded-full bg-[#0A0A0E] border border-white/35 shadow-md" />
+          {/* Pressed Paper Center Label + Brushed Steel Spindle */}
+          <div className="w-full h-full rounded-full overflow-hidden ring-[6px] ring-[#08080B] shadow-[0_0_24px_rgba(0,0,0,0.8)] relative">
+            <img
+              src={track.coverUrl}
+              alt={track.title}
+              draggable={false}
+              decoding="async"
+              className="w-full h-full object-cover select-none pointer-events-none"
+            />
+            {/* Subtle Paper Label Stamper Crease Ring */}
+            <div className="absolute inset-[16%] rounded-full border border-black/22 shadow-[inset_0_1px_0_rgba(255,255,255,0.18)] pointer-events-none" />
+            {/* Machined Brushed-Steel Center Spindle Pin */}
+            <div className="absolute inset-0 m-auto w-7 h-7 rounded-full bg-[#09090C]/85 border border-black/60 flex items-center justify-center pointer-events-none">
+              <div
+                style={{
+                  background:
+                    'radial-gradient(circle at 35% 32%, #F8FAFC 0%, #94A3B8 45%, #334155 82%, #0F172A 100%)',
+                }}
+                className="w-3.5 h-3.5 rounded-full ring-1 ring-black/70 shadow-[0_1px_3px_rgba(0,0,0,0.8)]"
+              />
+            </div>
+          </div>
         </div>
+
+        {/* Stationary Soft Anisotropic Specular Sheen */}
+        <div
+          aria-hidden="true"
+          style={{
+            background:
+              'conic-gradient(from 208deg at 50% 50%, transparent 0deg, rgba(255,255,255,0.075) 26deg, transparent 58deg, transparent 180deg, rgba(255,255,255,0.06) 208deg, transparent 242deg)',
+          }}
+          className="absolute inset-[2px] rounded-full pointer-events-none mix-blend-screen"
+        />
       </div>
-    </div>
-  );
-});
+    );
+  }
+);
 
 const SpinningCoverImage: React.FC<{
   src: string;
@@ -597,11 +824,11 @@ const SpinningCoverImage: React.FC<{
 });
 
 /**
- * NetEase Cloud Music Style Vinyl Turntable (`黑胶唱片机`):
- * - Supports left/right slide track-switch animation (`vinylSlideOutLeft` / `vinylSlideInRight` & reverse)
- * - Tonearm (`唱针`) automatically lifts (`-26deg`) during track transitions or horizontal drag,
- *   then gently drops (`2deg`) onto the spinning vinyl once the new record settles into place.
- * - Supports interactive mouse/touch horizontal swipe (`左滑下一首，右滑上一首`).
+ * High-Craft Direct-Drive Turntable with Precision S-Shaped Metallic Tonearm:
+ * - Brushed titanium/aluminum concentric gimbal bearing assembly + anti-skate dial
+ * - Cylindrical rear steel counterweight with knurled gauge band
+ * - Curved 3D cylindrical S-shaped aluminum arm tube with upper specular highlight & cast drop shadow
+ * - Bayonet locking collar, finger-lift wire, angled matte-obsidian headshell, cartridge & stylus tip
  */
 const NeteaseVinylTurntable: React.FC<{
   track: CanonicalTrack;
@@ -631,7 +858,6 @@ const NeteaseVinylTurntable: React.FC<{
     const [isSwitching, setIsSwitching] = useState(false);
     const [tonearmLiftedForSwitch, setTonearmLiftedForSwitch] = useState(false);
 
-    // Interactive horizontal swipe state
     const pointerStartXRef = useRef<number | null>(null);
     const [dragOffsetX, setDragOffsetX] = useState(0);
 
@@ -661,7 +887,7 @@ const NeteaseVinylTurntable: React.FC<{
         window.clearTimeout(armTimer);
         window.clearTimeout(doneTimer);
       };
-    }, [track]);
+    }, [track.id]);
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
@@ -673,6 +899,11 @@ const NeteaseVinylTurntable: React.FC<{
       if (pointerStartXRef.current === null) return;
       const dx = e.clientX - pointerStartXRef.current;
       setDragOffsetX(Math.max(-160, Math.min(160, dx)));
+    };
+
+    const cancelPointerGesture = () => {
+      pointerStartXRef.current = null;
+      setDragOffsetX(0);
     };
 
     const finishPointerGesture = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -696,13 +927,13 @@ const NeteaseVinylTurntable: React.FC<{
 
     const sizeClass =
       variant === 'vinyl'
-        ? 'w-[340px] h-[340px] sm:w-[410px] sm:h-[410px] lg:w-[460px] lg:h-[460px] xl:w-[496px] xl:h-[496px] 2xl:w-[530px] 2xl:h-[530px]'
-        : 'w-[340px] h-[340px] xl:w-[410px] xl:h-[410px] 2xl:w-[450px] 2xl:h-[450px]';
+        ? 'w-[336px] h-[336px] sm:w-[404px] sm:h-[404px] lg:w-[452px] lg:h-[452px] xl:w-[488px] xl:h-[488px] 2xl:w-[520px] 2xl:h-[520px]'
+        : 'w-[332px] h-[332px] xl:w-[400px] xl:h-[400px] 2xl:w-[440px] 2xl:h-[440px]';
 
     const ringPaddingClass =
       variant === 'vinyl'
-        ? 'p-[56px] sm:p-[68px] lg:p-[76px] xl:p-[82px] 2xl:p-[88px]'
-        : 'p-[54px] xl:p-[66px] 2xl:p-[72px]';
+        ? 'p-[64px] sm:p-[76px] lg:p-[86px] xl:p-[94px] 2xl:p-[100px]'
+        : 'p-[62px] xl:p-[76px] 2xl:p-[84px]';
 
     if (!vinylPlatterStyle) {
       return (
@@ -710,15 +941,15 @@ const NeteaseVinylTurntable: React.FC<{
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishPointerGesture}
-          onPointerCancel={finishPointerGesture}
+          onPointerCancel={cancelPointerGesture}
           style={{
             transform: isDragging
               ? `translate3d(${dragOffsetX}px, 0, 0) scale(0.97)`
               : undefined,
           }}
           title="左右滑动切歌 · 点击切换黑胶唱盘"
-          className={`${sizeClass} rounded-[24px] overflow-hidden shadow-[0_28px_75px_rgba(0,0,0,0.75)] ring-1 ring-white/20 transition-transform duration-500 ease-out cursor-grab active:cursor-grabbing ${
-            isPlaying ? 'scale-100' : 'scale-[0.95]'
+          className={`${sizeClass} relative rounded-2xl overflow-hidden shadow-[0_34px_84px_rgba(0,0,0,0.72)] ring-1 ring-white/15 transition-transform duration-500 ease-out cursor-grab active:cursor-grabbing ${
+            isPlaying ? 'scale-100' : 'scale-[0.96]'
           }`}
         >
           <img
@@ -748,51 +979,225 @@ const NeteaseVinylTurntable: React.FC<{
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishPointerGesture}
-        onPointerCancel={finishPointerGesture}
-        title="左右滑动黑胶唱片可切歌"
+        onPointerCancel={cancelPointerGesture}
+        title="左右滑动黑胶唱片切歌 · 点击切换唱片/封面视图"
         className={`relative ${sizeClass} flex items-center justify-center cursor-grab active:cursor-grabbing select-none touch-pan-y`}
       >
-        {/* Tonearm (唱针): lifts on pause, drag, or track switch */}
+        {/* Precision Metallic S-Shaped Tonearm Assembly (Pivot at 132,48 inside 180x260 viewBox = 73.33% 18.46%) */}
         <div
           style={{
-            transformOrigin: '78% 18%',
-            transform: isTonearmDown ? 'rotate(2deg)' : 'rotate(-26deg)',
-            transition: 'transform 460ms cubic-bezier(0.22, 1, 0.36, 1)',
+            transformOrigin: '73.33% 18.46%',
+            transform: isTonearmDown ? 'rotate(3deg)' : 'rotate(-23deg)',
+            transition: 'transform 560ms cubic-bezier(0.22, 1, 0.36, 1)',
+            willChange: 'transform',
           }}
-          className={`absolute -top-6 right-2 z-30 ${
+          className={`absolute -top-7 -right-6 sm:-right-8 z-30 ${
             variant === 'vinyl'
-              ? 'w-36 h-48 xl:w-40 xl:h-54'
-              : 'w-32 h-44 xl:w-36 xl:h-48'
+              ? 'w-44 h-64 sm:w-48 sm:h-70 xl:w-52 xl:h-76'
+              : 'w-40 h-58 xl:w-46 xl:h-66'
           } pointer-events-none`}
         >
-          <div className="absolute top-2 right-3 w-8.5 h-8.5 rounded-full bg-white/20 border border-white/30 shadow-lg flex items-center justify-center">
-            <div className="w-3 h-3 rounded-full bg-[#121216] border border-white/40" />
-          </div>
-          <svg
-            viewBox="0 0 110 150"
-            className="w-full h-full drop-shadow-[0_8px_18px_rgba(0,0,0,0.65)]"
+          <div
+            style={{
+              animation: isTonearmDown
+                ? 'stageTonearmSway 7s ease-in-out infinite'
+                : 'none',
+              transformOrigin: '73.33% 18.46%',
+            }}
+            className="w-full h-full"
           >
-            <path
-              d="M 84 26 L 66 96 L 38 128"
-              fill="none"
-              stroke="rgba(255,255,255,0.84)"
-              strokeWidth="4.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <rect
-              x="28"
-              y="120"
-              width="14.5"
-              height="9.2"
-              rx="2.5"
-              transform="rotate(-38 36 125)"
-              fill="#FFFFFF"
-            />
-          </svg>
+            <svg viewBox="0 0 180 260" className="w-full h-full overflow-visible">
+              <defs>
+                <linearGradient id="gimbalOuterMetal" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="#E4E7EE" />
+                  <stop offset="32%" stopColor="#7A7F8D" />
+                  <stop offset="62%" stopColor="#C8CDD8" />
+                  <stop offset="100%" stopColor="#2A2D35" />
+                </linearGradient>
+                <linearGradient id="gimbalCapMetal" x1="15%" y1="10%" x2="85%" y2="90%">
+                  <stop offset="0%" stopColor="#F8FAFC" />
+                  <stop offset="50%" stopColor="#949BA8" />
+                  <stop offset="100%" stopColor="#3B3F4A" />
+                </linearGradient>
+                <linearGradient id="counterweightMetal" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stopColor="#353842" />
+                  <stop offset="38%" stopColor="#D5D9E2" />
+                  <stop offset="68%" stopColor="#8B919E" />
+                  <stop offset="100%" stopColor="#23252C" />
+                </linearGradient>
+                <linearGradient id="tonearmTubeGrad" x1="0%" y1="0%" x2="100%" y2="15%">
+                  <stop offset="0%" stopColor="#525764" />
+                  <stop offset="45%" stopColor="#E2E6EE" />
+                  <stop offset="78%" stopColor="#9399A6" />
+                  <stop offset="100%" stopColor="#2D3039" />
+                </linearGradient>
+              </defs>
+
+              {/* Soft Cast Drop Shadow onto Vinyl & Plinth */}
+              <path
+                d="M 132 52 C 140 98, 108 136, 102 174 C 98 200, 82 218, 60 236"
+                fill="none"
+                stroke="rgba(0, 0, 0, 0.52)"
+                strokeWidth="7.5"
+                strokeLinecap="round"
+                transform="translate(-4, 9)"
+                style={{ filter: 'blur(3.5px)' }}
+              />
+
+              {/* Stationary Gimbal Mounting Base Plate & Anti-Skate Dial */}
+              <circle
+                cx="132"
+                cy="48"
+                r="24"
+                fill="url(#gimbalOuterMetal)"
+                stroke="rgba(255,255,255,0.28)"
+                strokeWidth="0.8"
+              />
+              <circle
+                cx="132"
+                cy="48"
+                r="18.5"
+                fill="#111217"
+                stroke="rgba(255,255,255,0.12)"
+                strokeWidth="0.7"
+              />
+              {/* Precision Anti-Skate Bias Dial */}
+              <circle
+                cx="159"
+                cy="55"
+                r="5.2"
+                fill="url(#gimbalCapMetal)"
+                stroke="#181920"
+                strokeWidth="1"
+              />
+              <circle cx="159" cy="55" r="2" fill="#1F2129" />
+
+              {/* Rear Counterweight Shaft & Cylindrical Brushed-Steel Barrel */}
+              <path
+                d="M 132 48 L 143 16"
+                fill="none"
+                stroke="url(#tonearmTubeGrad)"
+                strokeWidth="4.6"
+                strokeLinecap="round"
+              />
+              <g transform="rotate(20 141 21)">
+                <rect
+                  x="131"
+                  y="10"
+                  width="20"
+                  height="21"
+                  rx="3.2"
+                  fill="url(#counterweightMetal)"
+                  stroke="rgba(255,255,255,0.22)"
+                  strokeWidth="0.7"
+                />
+                {/* Knurled Tracking-Force Scale Ring */}
+                <rect
+                  x="131"
+                  y="24"
+                  width="20"
+                  height="3.2"
+                  fill="#17181E"
+                />
+              </g>
+
+              {/* Gimbal Bearing Yoke & Center Pivot Cap */}
+              <rect
+                x="120"
+                y="43"
+                width="24"
+                height="10"
+                rx="3"
+                fill="#22242D"
+                stroke="rgba(255,255,255,0.18)"
+                strokeWidth="0.7"
+              />
+              <circle
+                cx="132"
+                cy="48"
+                r="9.5"
+                fill="url(#gimbalCapMetal)"
+                stroke="rgba(0,0,0,0.55)"
+                strokeWidth="0.9"
+              />
+              <circle cx="132" cy="48" r="2.2" fill="#2A2D36" />
+
+              {/* 3D Cylindrical S-Shaped Metallic Arm Tube */}
+              <path
+                d="M 132 48 C 138 94, 108 132, 102 170 C 98 196, 82 214, 62 230"
+                fill="none"
+                stroke="url(#tonearmTubeGrad)"
+                strokeWidth="4.8"
+                strokeLinecap="round"
+              />
+              {/* Upper Metallic Specular Highlight */}
+              <path
+                d="M 131.3 48 C 137.3 94, 107.3 132, 101.3 170 C 97.3 196, 81.3 214, 61.3 229.4"
+                fill="none"
+                stroke="rgba(255, 255, 255, 0.78)"
+                strokeWidth="1.15"
+                strokeLinecap="round"
+              />
+
+              {/* SME Bayonet Locking Collar */}
+              <g transform="translate(63, 229) rotate(40)">
+                <rect
+                  x="-3.6"
+                  y="-4"
+                  width="7.2"
+                  height="5.5"
+                  rx="1.2"
+                  fill="url(#gimbalCapMetal)"
+                  stroke="#14151A"
+                  strokeWidth="0.6"
+                />
+
+                {/* Curved Metallic Finger-Lift Wire */}
+                <path
+                  d="M 3.5 3 C 10 4, 13 9, 12 14"
+                  fill="none"
+                  stroke="#D8DCE6"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                />
+
+                {/* Cartridge Body Underneath Headshell */}
+                <rect
+                  x="-3.8"
+                  y="4"
+                  width="7.6"
+                  height="15"
+                  rx="1.4"
+                  fill="#2C303A"
+                />
+                {/* Fine Tapered Cantilever & Stylus Tip */}
+                <line
+                  x1="0"
+                  y1="19"
+                  x2="0"
+                  y2="23.5"
+                  stroke="#E2E8F0"
+                  strokeWidth="1.1"
+                  strokeLinecap="round"
+                />
+                <circle cx="0" cy="23.8" r="0.9" fill="#FFFFFF" />
+
+                {/* Anodized Matte-Obsidian Headshell Top Plate */}
+                <path
+                  d="M -4.2 1.2 L 4.2 1.2 L 5.2 18.5 C 5.2 20.2, -5.2 20.2, -5.2 18.5 Z"
+                  fill="#17181E"
+                  stroke="#686E7C"
+                  strokeWidth="0.8"
+                />
+                {/* Dual Brushed-Steel Cartridge Mounting Screws */}
+                <circle cx="-1.8" cy="13.5" r="0.85" fill="#CBD5E1" />
+                <circle cx="1.8" cy="13.5" r="0.85" fill="#CBD5E1" />
+              </g>
+            </svg>
+          </div>
         </div>
 
-        {/* Outgoing Disc (slides out left or right during track transition) */}
+        {/* Outgoing Disc */}
         {isSwitching && outgoingTrack && (
           <div
             key={`out-${outgoingTrack.id}`}
@@ -817,11 +1222,12 @@ const NeteaseVinylTurntable: React.FC<{
           style={{
             willChange: 'transform, opacity',
             animation: incomingAnim,
-            transform: !isSwitching && dragOffsetX !== 0
-              ? `translate3d(${dragOffsetX}px, 0, 0) scale(${
-                  1 - Math.min(0.12, Math.abs(dragOffsetX) / 900)
-                })`
-              : undefined,
+            transform:
+              !isSwitching && dragOffsetX !== 0
+                ? `translate3d(${dragOffsetX}px, 0, 0) scale(${
+                    1 - Math.min(0.12, Math.abs(dragOffsetX) / 900)
+                  })`
+                : undefined,
             transition:
               !isSwitching && dragOffsetX === 0
                 ? 'transform 280ms cubic-bezier(0.22, 1, 0.36, 1)'
@@ -869,6 +1275,7 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
   const tracks = usePlayerStore((s) => s.tracks);
   const playlists = usePlayerStore((s) => s.playlists);
   const playTrack = usePlayerStore((s) => s.playTrack);
+  const playFromQueue = usePlayerStore((s) => s.playFromQueue);
   const removeFromQueue = usePlayerStore((s) => s.removeFromQueue);
   const clearQueue = usePlayerStore((s) => s.clearQueue);
   const layoutMode = usePlayerStore((s) => s.stageLayoutMode);
@@ -876,10 +1283,39 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
 
   const [showTranslation, setShowTranslation] = useState(true);
   const [showRomanization, setShowRomanization] = useState(true);
+  const [lyricOptionsOpen, setLyricOptionsOpen] = useState(false);
+  const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
+  const lyricOptionsRef = useRef<HTMLDivElement | null>(null);
+  const sourcePopoverRef = useRef<HTMLDivElement | null>(null);
 
-  // CRITICAL PERFORMANCE INVARIANT:
-  // Subscribe ONLY to `activeLineIndex` (which changes once every ~4 seconds),
-  // NOT `currentTimeMs` (which changes 30 times per second)!
+  const preMuteVolRef = useRef<number>(volume > 0 ? volume : 80);
+  if (volume > 0) {
+    preMuteVolRef.current = volume;
+  }
+
+  useEffect(() => {
+    if (!lyricOptionsOpen && !sourcePopoverOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        lyricOptionsOpen &&
+        lyricOptionsRef.current &&
+        !lyricOptionsRef.current.contains(target)
+      ) {
+        setLyricOptionsOpen(false);
+      }
+      if (
+        sourcePopoverOpen &&
+        sourcePopoverRef.current &&
+        !sourcePopoverRef.current.contains(target)
+      ) {
+        setSourcePopoverOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [lyricOptionsOpen, sourcePopoverOpen]);
+
   const activeLineIndex = usePlayerStore((s) =>
     isStageOpen
       ? findActiveLyricIndex(
@@ -899,20 +1335,30 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
     []
   );
 
-  const { prevBaseUrl, activeBaseUrl, glowColor, accentRgb, transitionKey } =
-    useCrossfadingCoverBackdrop(currentTrack.coverUrl);
+  const {
+    prevBaseUrl,
+    activeBaseUrl,
+    glowColor,
+    accentRgb,
+    transitionKey,
+    isCrossfading,
+  } = useCrossfadingCoverBackdrop(currentTrack.coverUrl);
 
-  // Pre-warm adjacent (next & prev) track covers in idle background so switching tracks
-  // hits `prebakedCache` in 0ms and starts the background crossfade immediately!
+  const signalMeta = useMemo(
+    () => resolveTransportSignalMeta(currentTrack, activeSourceForPlayback),
+    [currentTrack, activeSourceForPlayback]
+  );
+  const qualityCaption = `${signalMeta.codecLabel} · ${signalMeta.sourceBadge}`;
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      const { tracks, currentTrack: curr } = usePlayerStore.getState();
-      if (tracks.length <= 1) return;
-      const idx = tracks.findIndex((t) => t.id === curr.id);
+      const { tracks: allTracks, currentTrack: curr } = usePlayerStore.getState();
+      if (allTracks.length <= 1) return;
+      const idx = allTracks.findIndex((t) => t.id === curr.id);
       if (idx < 0) return;
-      const nextUrl = tracks[(idx + 1) % tracks.length]?.coverUrl;
+      const nextUrl = allTracks[(idx + 1) % allTracks.length]?.coverUrl;
       const prevUrl =
-        tracks[(idx - 1 + tracks.length) % tracks.length]?.coverUrl;
+        allTracks[(idx - 1 + allTracks.length) % allTracks.length]?.coverUrl;
       if (nextUrl) void prebakeCoverAsync(nextUrl);
       if (prevUrl) void prebakeCoverAsync(prevUrl);
     }, 320);
@@ -953,30 +1399,44 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
   }, [isFullscreen]);
 
   useEffect(() => {
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) {
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isStageOpen) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.isContentEditable ||
+          active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT')
+      ) {
+        return;
+      }
       if (e.key === 'F11') {
         e.preventDefault();
         void toggleFullscreen();
-      } else if (
-        e.key === '1' &&
-        document.activeElement?.tagName !== 'INPUT'
-      ) {
+      } else if (e.key === '1') {
         handleSelectLayoutMode('combo');
-      } else if (
-        e.key === '2' &&
-        document.activeElement?.tagName !== 'INPUT'
-      ) {
+      } else if (e.key === '2') {
         handleSelectLayoutMode('vinyl');
-      } else if (
-        e.key === '3' &&
-        document.activeElement?.tagName !== 'INPUT'
-      ) {
+      } else if (e.key === '3') {
         handleSelectLayoutMode('lyrics');
-      } else if (
-        e.key === '4' &&
-        document.activeElement?.tagName !== 'INPUT'
-      ) {
+      } else if (e.key === '4') {
         handleSelectLayoutMode('editorial');
       }
     };
@@ -984,17 +1444,18 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
     return () => window.removeEventListener('keydown', onKey);
   }, [isStageOpen, toggleFullscreen, handleSelectLayoutMode]);
 
+  // Auto-dim top chrome gently after 3.2s of pointer inactivity while playing
   const resetHudIdleTimer = useCallback(() => {
     setHudIdle((prev) => (prev ? false : prev));
     if (idleTimerRef.current !== null) {
       window.clearTimeout(idleTimerRef.current);
     }
-    if (isFullscreen && isPlaying) {
+    if (isPlaying && !lyricOptionsOpen && !sourcePopoverOpen) {
       idleTimerRef.current = window.setTimeout(() => {
         setHudIdle(true);
-      }, 4000);
+      }, 3200);
     }
-  }, [isFullscreen, isPlaying]);
+  }, [isPlaying, lyricOptionsOpen, sourcePopoverOpen]);
 
   useEffect(() => {
     resetHudIdleTimer();
@@ -1010,42 +1471,75 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const springScrollRafRef = useRef<number | null>(null);
   const [isUserScrolling, setIsUserScrolling] = useState(false);
+  const isUserScrollingRef = useRef(false);
   const userScrollTimerRef = useRef<number | null>(null);
 
   const handleManualScrollActivity = useCallback(() => {
+    if (springScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(springScrollRafRef.current);
+      springScrollRafRef.current = null;
+    }
+    isUserScrollingRef.current = true;
     setIsUserScrolling((prev) => (prev ? prev : true));
     if (userScrollTimerRef.current !== null) {
       window.clearTimeout(userScrollTimerRef.current);
     }
     userScrollTimerRef.current = window.setTimeout(() => {
+      isUserScrollingRef.current = false;
       setIsUserScrolling(false);
-    }, 4000);
+    }, 4200);
   }, []);
+
+  const resumeLyricFollow = useCallback(() => {
+    if (userScrollTimerRef.current !== null) {
+      window.clearTimeout(userScrollTimerRef.current);
+      userScrollTimerRef.current = null;
+    }
+    isUserScrollingRef.current = false;
+    setIsUserScrolling(false);
+  }, []);
+
+  useEffect(() => {
+    isUserScrollingRef.current = false;
+    setIsUserScrolling(false);
+    if (userScrollTimerRef.current !== null) {
+      window.clearTimeout(userScrollTimerRef.current);
+      userScrollTimerRef.current = null;
+    }
+  }, [currentTrack.id]);
 
   useEffect(() => {
     return () => {
       if (userScrollTimerRef.current !== null) {
         window.clearTimeout(userScrollTimerRef.current);
       }
+      if (springScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(springScrollRafRef.current);
+      }
     };
   }, []);
 
   useEffect(() => {
-    if (!isStageOpen || isUserScrolling || layoutMode === 'vinyl' || layoutMode === 'editorial') return;
+    if (
+      !isStageOpen ||
+      isUserScrollingRef.current ||
+      layoutMode === 'vinyl' ||
+      layoutMode === 'editorial'
+    ) {
+      return;
+    }
     const container = scrollContainerRef.current;
     const targetEl = lineRefs.current[activeLineIndex];
     if (container && targetEl) {
       const targetTop =
         targetEl.offsetTop -
-        container.clientHeight / 2 +
+        container.clientHeight * 0.44 +
         targetEl.clientHeight / 2;
-      container.scrollTo({
-        top: Math.max(0, targetTop),
-        behavior: 'smooth',
-      });
+      animateStageSpringScroll(container, targetTop, springScrollRafRef);
     }
-  }, [activeLineIndex, isStageOpen, isUserScrolling, currentTrack.id, layoutMode]);
+  }, [activeLineIndex, isStageOpen, currentTrack.id, layoutMode, isUserScrolling]);
 
   const [c1, c2, c3] = currentTrack.dominantColors || [
     '#3F1D2B',
@@ -1058,12 +1552,58 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
     [setVolume]
   );
 
+  const handleToggleMute = useCallback(() => {
+    setVolume(volume === 0 ? Math.max(10, preMuteVolRef.current) : 0);
+  }, [volume, setVolume]);
+
   const renderEditorialLyricLine = useCallback(
     (line: LyricLine, isActiveLine: boolean) => (
       <LyricLineText line={line} isActiveLine={isActiveLine} />
     ),
     []
   );
+
+  const handleCloseEditorialStage = useCallback(() => {
+    if (isFullscreen) {
+      void toggleFullscreen();
+    }
+    setStageOpen(false);
+  }, [isFullscreen, toggleFullscreen, setStageOpen]);
+
+  const handleEditorialPlayTrack = useCallback(
+    (t: CanonicalTrack) => playTrack(t),
+    [playTrack]
+  );
+
+  const handleEditorialToggleTranslation = useCallback(
+    () => setShowTranslation((v) => !v),
+    []
+  );
+
+  const handleEditorialToggleRomanization = useCallback(
+    () => setShowRomanization((v) => !v),
+    []
+  );
+
+  const handleEditorialToggleDesktopLyric = useCallback(
+    () => setDesktopLyricOpen(!isDesktopLyricOpen),
+    [isDesktopLyricOpen, setDesktopLyricOpen]
+  );
+
+  const handleEditorialToggleDesktopLyricLock = useCallback(
+    () => setDesktopLyricLocked(!isDesktopLyricLocked),
+    [isDesktopLyricLocked, setDesktopLyricLocked]
+  );
+
+  const handleEditorialToggleFullscreen = useCallback(
+    () => void toggleFullscreen(),
+    [toggleFullscreen]
+  );
+
+  const handleEditorialOpenEq = useCallback(() => {
+    setStageOpen(false);
+    setActiveNav('settings');
+  }, [setStageOpen, setActiveNav]);
 
   const resolvedAccentRgb =
     accentRgb ||
@@ -1073,42 +1613,21 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
       b: 48,
     };
   const sleevePalette = deriveSleevePalette(resolvedAccentRgb);
+  const hasMultipleSources = currentTrack.bindings.length > 1;
 
   return (
     <div
       onMouseMove={resetHudIdleTimer}
       className="relative w-full h-full flex flex-col justify-between overflow-hidden"
     >
-      <style>{`
-        @keyframes subtleGlowDrift {
-          0%   { transform: translate3d(-18%, -12%, 0) scale(1); }
-          50%  { transform: translate3d(22%, 14%, 0) scale(1.18); }
-          100% { transform: translate3d(-18%, -12%, 0) scale(1); }
-        }
-        @keyframes bgCrossfadeIn {
-          0%   { opacity: 0; transform: scale(1.12); }
-          100% { opacity: 1; transform: scale(1.06); }
-        }
-        @keyframes vinylSlideOutLeft {
-          0%   { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
-          100% { transform: translate3d(-108%, 0, 0) scale(0.82); opacity: 0; }
-        }
-        @keyframes vinylSlideInRight {
-          0%   { transform: translate3d(108%, 0, 0) scale(0.82); opacity: 0; }
-          100% { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
-        }
-        @keyframes vinylSlideOutRight {
-          0%   { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
-          100% { transform: translate3d(108%, 0, 0) scale(0.82); opacity: 0; }
-        }
-        @keyframes vinylSlideInLeft {
-          0%   { transform: translate3d(-108%, 0, 0) scale(0.82); opacity: 0; }
-          100% { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
-        }
-      `}</style>
-
       {layoutMode === 'editorial' ? (
-        <>
+        <motion.div
+          key="editorial-stage-root"
+          initial={{ opacity: 0, scale: 0.985 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+          className="relative w-full h-full flex flex-col justify-between overflow-hidden"
+        >
           <div
             className="absolute inset-0 pointer-events-none select-none z-0 transition-[background] duration-700"
             style={{
@@ -1143,811 +1662,961 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
             onToggleFavorite={toggleFavorite}
             onCyclePlayMode={cyclePlayMode}
             onVolumeChange={handleVolumePct}
-            onCloseStage={() => {
-              if (isFullscreen) {
-                void toggleFullscreen();
-              }
-              setStageOpen(false);
-            }}
-            onPlayTrack={(t) => playTrack(t)}
+            onCloseStage={handleCloseEditorialStage}
+            onPlayTrack={handleEditorialPlayTrack}
+            onPlayQueueTrack={playFromQueue}
             onRemoveFromQueue={removeFromQueue}
             onClearQueue={clearQueue}
             onSwitchSource={switchPlaybackSource}
             onAdjustLyricOffset={adjustLyricOffset}
-            onToggleTranslation={() => setShowTranslation((v) => !v)}
-            onToggleRomanization={() => setShowRomanization((v) => !v)}
-            onToggleDesktopLyric={() => setDesktopLyricOpen(!isDesktopLyricOpen)}
-            onToggleDesktopLyricLock={() =>
-              setDesktopLyricLocked(!isDesktopLyricLocked)
-            }
-            onToggleFullscreen={() => void toggleFullscreen()}
-            onOpenEq={() => {
-              setStageOpen(false);
-              setActiveNav('settings');
-            }}
+            onToggleTranslation={handleEditorialToggleTranslation}
+            onToggleRomanization={handleEditorialToggleRomanization}
+            onToggleDesktopLyric={handleEditorialToggleDesktopLyric}
+            onToggleDesktopLyricLock={handleEditorialToggleDesktopLyricLock}
+            onToggleFullscreen={handleEditorialToggleFullscreen}
+            onOpenEq={handleEditorialOpenEq}
           />
-        </>
+        </motion.div>
       ) : (
-        <>
-      {/* =====================================================================
-          ULTRA-LIGHTWEIGHT GPU BACKDROP WITH DUAL-BUFFER CROSSFADE
-          - Zero CSS `filter: blur()` on full-screen nodes (eliminates track-switch hitch)
-          - Smooth 680ms opacity + subtle scale crossfade between `prevBaseUrl` & `activeBaseUrl`
-         ===================================================================== */}
-      <div className="absolute inset-0 pointer-events-none overflow-hidden select-none z-0">
-        <div
-          className="absolute inset-0 transition-colors duration-700"
-          style={{
-            background: `radial-gradient(circle at 24% 32%, ${c1} 0%, transparent 65%), radial-gradient(circle at 76% 72%, ${c2} 0%, transparent 65%), linear-gradient(155deg, #101015 0%, ${c3} 100%)`,
-          }}
-        />
-
-        {/* Previous Song Blurred Cover (underneath during 680ms crossfade) */}
-        {prevBaseUrl && (
-          <img
-            src={prevBaseUrl}
-            alt=""
-            aria-hidden="true"
-            className="absolute inset-0 w-full h-full object-cover scale-106"
-          />
-        )}
-
-        {/* Active Song Blurred Cover (smooth 680ms GPU crossfade-in) */}
-        {activeBaseUrl && (
-          <img
-            key={transitionKey}
-            src={activeBaseUrl}
-            alt=""
-            aria-hidden="true"
-            style={{
-              willChange: 'opacity, transform',
-              animation: 'bgCrossfadeIn 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards',
-            }}
-            className="absolute inset-0 w-full h-full object-cover"
-          />
-        )}
-
-        {/* Single Lightweight Flowing Ambient Light Halo (Pure CSS radial-gradient) */}
-        <div
-          style={{
-            willChange: 'transform',
-            background: `radial-gradient(circle, ${glowColor} 0%, transparent 68%)`,
-            animation: 'subtleGlowDrift 22s ease-in-out infinite',
-            animationPlayState: isPlaying ? 'running' : 'paused',
-            transition: 'background 700ms ease',
-          }}
-          className="absolute top-[10%] left-[18%] w-[64vw] h-[64vw] rounded-full pointer-events-none"
-        />
-
-        {/* Subtle Vignette Scrim */}
-        <div
-          className="absolute inset-0"
-          style={{
-            background:
-              'radial-gradient(circle at 46% 48%, rgba(10, 10, 14, 0.04) 0%, rgba(10, 10, 14, 0.22) 100%)',
-          }}
-        />
-      </div>
-
-      {/* =====================================================================
-          1. MINIMALIST RESTRAINED TOP HUD
-         ===================================================================== */}
-      <header
-        className={`relative z-30 px-5 sm:px-10 xl:px-14 pt-4 sm:pt-5 pb-2 flex items-center justify-between flex-wrap gap-2.5 transition-opacity duration-500 shrink-0 ${
-          hudIdle ? 'opacity-15 hover:opacity-100' : 'opacity-100'
-        }`}
-      >
-        <div className="flex items-center gap-2.5 sm:gap-3">
-          <button
-            onClick={() => {
-              if (isFullscreen) {
-                void toggleFullscreen();
-              }
-              setStageOpen(false);
-            }}
-            className="w-9 h-9 rounded-full bg-white/[0.1] hover:bg-white/[0.18] border border-white/[0.1] flex items-center justify-center !text-white/85 hover:!text-white transition-colors cursor-pointer shrink-0"
-            title="收起播放页 (ESC)"
-          >
-            <ChevronDown className="w-5 h-5" />
-          </button>
-
-          <div className="hidden md:flex items-center gap-1 bg-black/25 border border-white/[0.1] p-1 rounded-full">
-            {currentTrack.bindings.map((b) => {
-              const isSelected = activeSourceForPlayback === b.source;
-              return (
-                <button
-                  key={b.source}
-                  onClick={() => switchPlaybackSource(b.source)}
-                  className={`relative px-3 py-1 rounded-full text-[12px] font-medium transition-colors cursor-pointer ${
-                    isSelected
-                      ? 'bg-white/[0.22] !text-white'
-                      : '!text-white/60 hover:!text-white/95'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5">
-                    <span>{SOURCE_LABELS[b.source]}</span>
-                    <span className="text-[10px] font-mono-tabular px-1.5 py-0.2 rounded bg-white/10 !text-white/80">
-                      {b.formatLabel}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          <div
-            role="group"
-            aria-label="播放页布局模式"
-            className="flex items-center bg-black/25 border border-white/[0.1] p-0.5 rounded-full"
-          >
-            {LAYOUT_MODES.map((m) => {
-              const Icon = m.icon;
-              const active = layoutMode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  onClick={() => handleSelectLayoutMode(m.id)}
-                  className={`px-3 py-1 rounded-full text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-white/20 !text-white font-semibold'
-                      : '!text-white/60 hover:!text-white'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{m.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="hidden xl:flex items-center gap-1.5 bg-black/25 border border-white/[0.1] px-3 py-1 rounded-full text-[11px] font-mono-tabular !text-white/75">
-            <Sliders className="w-3 h-3 !text-white/60" />
-            <span>
-              词轴 {lyricOffsetMs >= 0 ? `+${lyricOffsetMs}` : lyricOffsetMs}ms
-            </span>
-            <button
-              onClick={() => adjustLyricOffset(-200)}
-              className="px-1.5 py-0.5 rounded-full hover:bg-white/15 !text-white/85 cursor-pointer"
-            >
-              -0.2s
-            </button>
-            <button
-              onClick={() => adjustLyricOffset(200)}
-              className="px-1.5 py-0.5 rounded-full hover:bg-white/15 !text-white/85 cursor-pointer"
-            >
-              +0.2s
-            </button>
-          </div>
-
-          {/* Translation & Romanization switches */}
-          <div className="hidden sm:flex items-center bg-black/25 border border-white/[0.1] p-0.5 rounded-full">
-            <button
-              onClick={() => setShowTranslation((v) => !v)}
-              title={showTranslation ? '隐藏歌词中文翻译' : '显示歌词中文翻译'}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
-                showTranslation
-                  ? 'bg-white/20 !text-white'
-                  : '!text-white/45 hover:!text-white/80'
-              }`}
-            >
-              译
-            </button>
-            <button
-              onClick={() => setShowRomanization((v) => !v)}
-              title={showRomanization ? '隐藏罗马音/拼音' : '显示罗马音/拼音'}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
-                showRomanization
-                  ? 'bg-white/20 !text-white'
-                  : '!text-white/45 hover:!text-white/80'
-              }`}
-            >
-              音
-            </button>
-          </div>
-
-          <button
-            onClick={() => setPlayQueueOpen(!isPlayQueueOpen)}
-            className={`h-8 px-3 rounded-full border text-[11.5px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-              isPlayQueueOpen
-                ? 'bg-white/25 border-white/30 !text-white font-semibold'
-                : 'bg-black/25 border-white/[0.1] !text-white/75 hover:!text-white'
-            }`}
-            title="查看当前播放队列"
-          >
-            <span>队列</span>
-            {playQueue.length > 0 && (
-              <span className="w-4 h-4 rounded-full bg-[#FA2D48] text-[9.5px] font-bold !text-white flex items-center justify-center">
-                {playQueue.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => setDesktopLyricOpen(!isDesktopLyricOpen)}
-            className={`h-8 px-3 rounded-full border text-[11.5px] font-medium transition-colors cursor-pointer ${
-              isDesktopLyricOpen
-                ? 'bg-white/25 border-white/30 !text-white font-semibold'
-                : 'bg-black/25 border-white/[0.1] !text-white/75 hover:!text-white'
-            }`}
-          >
-            桌面歌词
-          </button>
-
-          {isDesktopLyricOpen && (
-            <button
-              onClick={() => setDesktopLyricLocked(!isDesktopLyricLocked)}
-              className={`h-8 px-2.5 rounded-full border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                isDesktopLyricLocked
-                  ? 'bg-amber-500/20 border-amber-400/50 !text-amber-200'
-                  : 'bg-black/25 border-white/[0.1] !text-white/70 hover:!text-white'
-              }`}
-            >
-              {isDesktopLyricLocked ? (
-                <>
-                  <Lock className="w-3 h-3" />
-                  <span>解锁</span>
-                </>
-              ) : (
-                <>
-                  <Unlock className="w-3 h-3" />
-                  <span>穿透</span>
-                </>
-              )}
-            </button>
-          )}
-
-          <button
-            onClick={() => void toggleFullscreen()}
-            title={isFullscreen ? '退出全屏 (F11)' : '全屏模式 (F11)'}
-            className={`h-8 px-3 rounded-full border text-[11.5px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-              isFullscreen
-                ? 'bg-white !text-black border-white font-semibold'
-                : 'bg-black/25 hover:bg-white/[0.18] border-white/[0.12] !text-white/90'
-            }`}
-          >
-            {isFullscreen ? (
-              <>
-                <Minimize2 className="w-3.5 h-3.5" />
-                <span>退出全屏</span>
-              </>
-            ) : (
-              <>
-                <Maximize2 className="w-3.5 h-3.5" />
-                <span>全屏</span>
-              </>
-            )}
-          </button>
-        </div>
-      </header>
-
-      {/* =====================================================================
-          2. STAGE BODY: 3 SWITCHABLE LAYOUT MODES
-         ===================================================================== */}
-
-      {layoutMode === 'vinyl' ? (
-        /* -------------------------------------------------------------------
-           MODE B: 黑胶唱片 (PURE VINYL SANCTUARY + REFINED TRANSPORT MATRIX)
-           ------------------------------------------------------------------- */
-        <div className="relative z-10 flex-1 min-h-0 flex flex-col items-center justify-between px-6 pb-6 pt-2 max-w-[1440px] w-full mx-auto">
-          <div className="flex-1 flex flex-col items-center justify-center relative w-full">
-            <NeteaseVinylTurntable
-              track={currentTrack}
-              isPlaying={isPlaying}
-              variant="vinyl"
-              onNextTrack={nextTrack}
-              onPrevTrack={prevTrack}
+        <motion.div
+          key="standard-stage-root"
+          initial={{ opacity: 0, scale: 0.988 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+          className="relative w-full h-full flex flex-col justify-between overflow-hidden"
+        >
+          {/* =================================================================
+              DEEP MUSEUM OPTICAL BACKDROP (ENSURES LUMINOUS WHITE LYRIC CONTRAST)
+             ================================================================= */}
+          <div className="absolute inset-0 pointer-events-none overflow-hidden select-none z-0">
+            <div
+              className="absolute inset-0 transition-colors duration-700"
+              style={{
+                background: `radial-gradient(circle at 24% 32%, ${c1} 0%, transparent 65%), radial-gradient(circle at 76% 72%, ${c2} 0%, transparent 65%), linear-gradient(155deg, #0B0B0F 0%, ${c3} 100%)`,
+              }}
             />
 
-            <div className="mt-6 text-center max-w-2xl space-y-1.5">
-              <div className="text-[22px] sm:text-[26px] font-bold !text-white tracking-tight">
-                {currentTrack.title}
-              </div>
-              <div className="text-[13.5px] !text-white/60 font-medium">
-                {currentTrack.artists.join(' / ')} — {currentTrack.album}
-              </div>
+            {prevBaseUrl && (
+              <img
+                src={prevBaseUrl}
+                alt=""
+                aria-hidden="true"
+                className="absolute inset-0 w-full h-full object-cover scale-106"
+              />
+            )}
 
-              {currentActiveLine && (
-                <div className="pt-3 text-[20px] sm:text-[24px] font-bold tracking-tight !text-white/95">
-                  <LyricLineText
-                    line={currentActiveLine}
-                    isActiveLine={true}
-                  />
-                  {currentActiveLine.translation && (
-                    <div className="text-[13.5px] !text-white/60 font-normal mt-1">
-                      {currentActiveLine.translation}
-                    </div>
-                  )}
-                </div>
-              )}
+            {activeBaseUrl && (
+              <img
+                key={transitionKey}
+                src={activeBaseUrl}
+                alt=""
+                aria-hidden="true"
+                style={{
+                  willChange: isCrossfading ? 'opacity, transform' : 'auto',
+                  animation:
+                    'bgCrossfadeIn 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards',
+                }}
+                className="absolute inset-0 w-full h-full object-cover"
+              />
+            )}
+
+            {/* Single Subtle Ambient Halo */}
+            <div
+              style={{
+                willChange: isPlaying ? 'transform' : 'auto',
+                background: `radial-gradient(circle, ${glowColor} 0%, transparent 68%)`,
+                animation: 'subtleGlowDrift 22s ease-in-out infinite',
+                animationPlayState: isPlaying ? 'running' : 'paused',
+                transition: 'background 700ms ease',
+              }}
+              className="absolute top-[10%] left-[18%] w-[64vw] h-[64vw] rounded-full pointer-events-none opacity-75"
+            />
+
+            {/* High-Contrast Dark Optical Gallery Scrim (Prevents muddy brown washout) */}
+            <div
+              className="absolute inset-0"
+              style={{
+                background:
+                  'radial-gradient(circle at 38% 46%, rgba(8, 8, 12, 0.42) 0%, rgba(7, 7, 10, 0.68) 100%)',
+              }}
+            />
+          </div>
+
+          {/* =================================================================
+              1. WHISPER-QUIET BORDERLESS TOP CHROME (AUTO-DIMMING, ZERO PILL SOUP)
+             ================================================================= */}
+          <header
+            className={`relative z-30 px-6 sm:px-10 xl:px-14 pt-4 pb-2 grid grid-cols-[1fr_auto_1fr] items-center gap-3 transition-opacity duration-500 shrink-0 ${
+              hudIdle
+                ? 'opacity-20 hover:opacity-100 focus-within:opacity-100'
+                : 'opacity-100'
+            }`}
+          >
+            {/* Left: Quiet Dismiss Chevron + Inline Borderless Source Selector */}
+            <div className="flex items-center gap-3 justify-start min-w-0">
+              <button
+                type="button"
+                onClick={handleCloseEditorialStage}
+                className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer shrink-0"
+                title="收起播放舞台 (ESC)"
+                aria-label="收起播放舞台"
+              >
+                <ChevronDown className="w-5 h-5" />
+              </button>
+
+              <div ref={sourcePopoverRef} className="relative hidden md:block">
+                <button
+                  type="button"
+                  disabled={!hasMultipleSources}
+                  onClick={() =>
+                    hasMultipleSources && setSourcePopoverOpen((v) => !v)
+                  }
+                  className={`text-[11.5px] font-mono-tabular tabular-nums !text-white/45 transition-colors ${
+                    hasMultipleSources
+                      ? 'hover:!text-white/90 cursor-pointer'
+                      : 'cursor-default'
+                  }`}
+                  title={hasMultipleSources ? '切换播放音源' : qualityCaption}
+                >
+                  {qualityCaption}
+                </button>
+
+                {sourcePopoverOpen && hasMultipleSources && (
+                  <div className="absolute top-8 left-0 min-w-[180px] p-1.5 rounded-xl bg-[#111217]/95 backdrop-blur-2xl border border-white/12 shadow-2xl z-50">
+                    {currentTrack.bindings.map((b) => {
+                      const isSelected = activeSourceForPlayback === b.source;
+                      return (
+                        <button
+                          type="button"
+                          key={b.source}
+                          onClick={() => {
+                            switchPlaybackSource(b.source);
+                            setSourcePopoverOpen(false);
+                          }}
+                          className="w-full px-3 py-1.5 rounded-lg text-[12px] flex items-center justify-between gap-4 !text-white/80 hover:!text-white hover:bg-white/[0.07] cursor-pointer"
+                        >
+                          <span>{SOURCE_LABELS[b.source]}</span>
+                          <span className="flex items-center gap-1.5 text-[10.5px] font-mono-tabular !text-white/45">
+                            <span>{b.formatLabel}</span>
+                            {isSelected && (
+                              <Check className="w-3 h-3 !text-white" />
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
 
-          <div className="w-full max-w-[600px] space-y-2 pt-2">
-            <StageScrubberRow
-              durationSeconds={currentTrack.durationSeconds}
-              seekToMs={seekToMs}
-              showCenterBadge={true}
-            />
-
-            <div className="flex items-center justify-between pt-1">
-              <div className="flex items-center gap-2 w-36">
-                <button
-                  onClick={() => toggleFavorite(currentTrack.id)}
-                  className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
-                  title="收藏至我喜欢"
-                >
-                  <Heart
-                    className={`w-4 h-4 ${
-                      currentTrack.isFavorite
-                        ? 'text-[#FA2D48] fill-current'
-                        : '!text-white/70 hover:!text-white'
+            {/* Center: Frosted Apple Music Segmented Mode Switcher */}
+            <div
+              role="group"
+              aria-label="播放页布局模式"
+              className="flex items-center gap-0.5 p-1 rounded-full bg-white/[0.08] border border-white/[0.12] backdrop-blur-xl justify-self-center shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
+            >
+              {LAYOUT_MODES.map((m) => {
+                const Icon = m.icon;
+                const active = layoutMode === m.id;
+                return (
+                  <button
+                    type="button"
+                    key={m.id}
+                    onClick={() => handleSelectLayoutMode(m.id)}
+                    title={m.label}
+                    className={`relative px-3 py-1 rounded-full text-[12px] flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      active
+                        ? '!text-white font-semibold'
+                        : '!text-white/55 hover:!text-white/90 font-medium'
                     }`}
-                  />
-                </button>
-                <button
-                  onClick={cyclePlayMode}
-                  className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/65 hover:!text-white transition-colors cursor-pointer"
-                  title="切换播放模式"
-                >
-                  {playMode === 'shuffle' ? (
-                    <Shuffle className="w-4 h-4" />
-                  ) : playMode === 'repeat_one' ? (
-                    <Repeat1 className="w-4 h-4 text-[#FA2D48]" />
-                  ) : (
-                    <Repeat className="w-4 h-4" />
-                  )}
-                </button>
-              </div>
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="stage-layout-mode-pill"
+                        transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                        className="absolute inset-0 rounded-full bg-white/[0.18] shadow-2xs pointer-events-none"
+                      />
+                    )}
+                    <Icon className="relative z-10 w-3.5 h-3.5 sm:hidden" />
+                    <span className="relative z-10 hidden sm:inline">{m.label}</span>
+                  </button>
+                );
+              })}
+            </div>
 
-              <div className="flex items-center gap-6">
+            {/* Right: Whisper-Quiet Icon Actions + Tucked Lyric Calibration Popover */}
+            <div className="flex items-center gap-1 justify-end">
+              {/* Tucked Lyric Offset & Bilingual Popover */}
+              <div ref={lyricOptionsRef} className="relative">
                 <button
-                  onClick={prevTrack}
-                  className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/85 hover:!text-white transition-transform active:scale-90 cursor-pointer"
-                >
-                  <SkipBack className="w-5 h-5 fill-current" />
-                </button>
-                <button
-                  onClick={togglePlay}
-                  className="w-13 h-13 rounded-full bg-white text-[#121216] flex items-center justify-center hover:scale-105 active:scale-95 transition-transform cursor-pointer shadow-[0_10px_28px_rgba(0,0,0,0.35)]"
-                >
-                  {isPlaying ? (
-                    <Pause className="w-5 h-5 fill-current" />
-                  ) : (
-                    <Play className="w-5 h-5 fill-current ml-0.5" />
-                  )}
-                </button>
-                <button
-                  onClick={nextTrack}
-                  className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/85 hover:!text-white transition-transform active:scale-90 cursor-pointer"
-                >
-                  <SkipForward className="w-5 h-5 fill-current" />
-                </button>
-              </div>
-
-              <div className="flex items-center justify-end gap-2.5 w-36">
-                <Volume2 className="w-4 h-4 !text-white/55 shrink-0" />
-                <div className="w-20">
-                  <SleekProgressBar
-                    percent={volume}
-                    onChangePercent={handleVolumePct}
-                    heightClass="h-1"
-                  />
-                </div>
-                <button
-                  onClick={() => {
-                    setStageOpen(false);
-                    setActiveNav('settings');
-                  }}
-                  title="打开 10 段参量均衡器"
-                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/65 hover:!text-white transition-colors cursor-pointer shrink-0"
+                  type="button"
+                  onClick={() => setLyricOptionsOpen((v) => !v)}
+                  title="歌词显示与词轴校准"
+                  aria-label="歌词显示与词轴校准"
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                    lyricOptionsOpen || lyricOffsetMs !== 0
+                      ? '!text-white bg-white/[0.08]'
+                      : '!text-white/50 hover:!text-white hover:bg-white/[0.06]'
+                  }`}
                 >
                   <Sliders className="w-3.5 h-3.5" />
                 </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : layoutMode === 'lyrics' ? (
-        /* -------------------------------------------------------------------
-           MODE C: 纯歌词 (PURE LYRICS CONCERT HALL + REFINED TRANSPORT MATRIX)
-           ------------------------------------------------------------------- */
-        <div className="relative z-10 flex-1 min-h-0 flex flex-col items-center justify-between px-4 sm:px-12 xl:px-24 pb-6 max-w-[1560px] w-full mx-auto overflow-hidden">
-          <div
-            ref={scrollContainerRef}
-            onWheel={handleManualScrollActivity}
-            onTouchMove={handleManualScrollActivity}
-            style={{
-              maskImage:
-                'linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%)',
-              WebkitMaskImage:
-                'linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%)',
-            }}
-            className="w-full flex-1 min-h-0 overflow-y-auto py-36 sm:py-52 px-4 sm:px-10 flex flex-col items-center text-center space-y-6 sm:space-y-8 no-scrollbar"
-          >
-            {currentTrack.lyrics.map((line, index) => {
-              const isActiveLine = index === activeLineIndex;
-              const distance = Math.abs(index - activeLineIndex);
-              const opacityVal = isActiveLine
-                ? 0.98
-                : isUserScrolling
-                ? 0.68
-                : Math.max(0.18, 0.5 - distance * 0.11);
 
-              return (
-                <div
-                  key={index}
-                  ref={(el) => {
-                    lineRefs.current[index] = el;
-                  }}
-                  onClick={() => {
-                    setIsUserScrolling(false);
-                    seekToMs(line.timeMs);
-                  }}
-                  style={{
-                    opacity: opacityVal,
-                    transform: isActiveLine
-                      ? 'translate3d(0, 0, 0) scale(1.03)'
-                      : 'translate3d(0, 0, 0) scale(0.94)',
-                    transformOrigin: 'center center',
-                  }}
-                  className="group cursor-pointer max-w-3xl transition-[transform,opacity] duration-300 ease-out hover:!opacity-95 py-2 px-5 rounded-2xl hover:bg-white/[0.04]"
-                >
-                  {line.romanization && showRomanization && (
-                    <div
-                      className={`text-[13.5px] sm:text-[15px] font-medium mb-1 tracking-wide ${
-                        isActiveLine ? '!text-white/80' : '!text-white/45'
-                      }`}
-                    >
-                      {line.romanization}
+                {lyricOptionsOpen && (
+                  <div className="absolute top-10 right-0 w-56 p-3 rounded-xl bg-[#111217]/95 backdrop-blur-2xl border border-white/12 shadow-2xl space-y-3 z-50">
+                    <div className="flex items-center justify-between text-[12px] !text-white/80">
+                      <span>双语辅助</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowTranslation((v) => !v)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                            showTranslation
+                              ? 'bg-white !text-[#111217]'
+                              : 'bg-white/[0.07] !text-white/55 hover:!text-white'
+                          }`}
+                        >
+                          译文
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowRomanization((v) => !v)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                            showRomanization
+                              ? 'bg-white !text-[#111217]'
+                              : 'bg-white/[0.07] !text-white/55 hover:!text-white'
+                          }`}
+                        >
+                          注音
+                        </button>
+                      </div>
                     </div>
-                  )}
 
-                  <div
-                    className={`font-bold leading-snug tracking-tight break-words ${
-                      isActiveLine
-                        ? 'text-[28px] sm:text-[36px] xl:text-[44px] !text-white'
-                        : 'text-[20px] sm:text-[24px] xl:text-[28px] !text-white/90'
-                    }`}
-                  >
-                    <LyricLineText line={line} isActiveLine={isActiveLine} />
+                    <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-mono-tabular !text-white/55">
+                        <span>词轴偏移</span>
+                        <span className="!text-white/85">
+                          {lyricOffsetMs >= 0
+                            ? `+${lyricOffsetMs}`
+                            : lyricOffsetMs}
+                          ms
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => adjustLyricOffset(-200)}
+                          className="py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-[11px] font-mono-tabular !text-white/85 cursor-pointer"
+                        >
+                          -0.2s 提前
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => adjustLyricOffset(200)}
+                          className="py-1 rounded-md bg-white/[0.07] hover:bg-white/[0.14] text-[11px] font-mono-tabular !text-white/85 cursor-pointer"
+                        >
+                          +0.2s 延后
+                        </button>
+                      </div>
+                    </div>
                   </div>
+                )}
+              </div>
 
-                  {line.translation && showTranslation && (
-                    <div
-                      className={`text-[14.5px] sm:text-[17px] mt-1.5 font-normal ${
-                        isActiveLine ? '!text-white/75' : '!text-white/45'
-                      }`}
-                    >
-                      {line.translation}
-                    </div>
+              <button
+                type="button"
+                onClick={() => setPlayQueueOpen(!isPlayQueueOpen)}
+                title="播放队列"
+                aria-label="播放队列"
+                className={`relative w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                  isPlayQueueOpen
+                    ? '!text-white bg-white/[0.1]'
+                    : '!text-white/50 hover:!text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                <ListMusic className="w-4 h-4" />
+                {playQueue.length > 0 && (
+                  <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-white" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDesktopLyricOpen(!isDesktopLyricOpen)}
+                title="桌面歌词"
+                aria-label="桌面歌词"
+                className={`w-8 h-8 rounded-lg text-[11.5px] font-semibold flex items-center justify-center transition-colors cursor-pointer ${
+                  isDesktopLyricOpen
+                    ? '!text-white bg-white/[0.1]'
+                    : '!text-white/50 hover:!text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                词
+              </button>
+
+              {isDesktopLyricOpen && (
+                <button
+                  type="button"
+                  onClick={() => setDesktopLyricLocked(!isDesktopLyricLocked)}
+                  title={isDesktopLyricLocked ? '解锁桌面歌词' : '锁定穿透'}
+                  aria-label={isDesktopLyricLocked ? '解锁桌面歌词' : '锁定穿透'}
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                    isDesktopLyricLocked
+                      ? '!text-amber-300 bg-amber-500/15'
+                      : '!text-white/50 hover:!text-white hover:bg-white/[0.06]'
+                  }`}
+                >
+                  {isDesktopLyricLocked ? (
+                    <Lock className="w-3.5 h-3.5" />
+                  ) : (
+                    <Unlock className="w-3.5 h-3.5" />
                   )}
+                </button>
+              )}
 
-                  {!isActiveLine && (
-                    <div className="opacity-0 group-hover:opacity-100 flex items-center justify-center gap-1.5 mt-1 text-[11px] font-mono-tabular text-white/75 transition-opacity">
-                      <Play className="w-2.5 h-2.5 fill-current" />
-                      <span>{formatDuration(Math.floor(line.timeMs / 1000))}</span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                title={isFullscreen ? '退出全屏 (F11)' : '全屏模式 (F11)'}
+                aria-label={isFullscreen ? '退出全屏' : '全屏'}
+                className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                  isFullscreen
+                    ? '!text-white bg-white/[0.12]'
+                    : '!text-white/50 hover:!text-white hover:bg-white/[0.06]'
+                }`}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+          </header>
 
-          <div className="w-full max-w-[680px] space-y-2 pt-2">
-            <StageScrubberRow
-              durationSeconds={currentTrack.durationSeconds}
-              seekToMs={seekToMs}
-            />
-
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3 min-w-0 w-52">
-                <SpinningCoverImage
-                  src={currentTrack.coverUrl}
-                  alt={currentTrack.title}
+          {/* =================================================================
+              2. STAGE BODY: VINYL / PURE LYRICS / COMBO SPLIT (SMOOTH MORPH)
+             ================================================================= */}
+          <motion.div
+            key={layoutMode}
+            initial={{ opacity: 0, y: 12, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            className="relative z-10 flex-1 min-h-0 flex flex-col w-full overflow-hidden"
+          >
+          {layoutMode === 'vinyl' ? (
+            /* ---------------------------------------------------------------
+               MODE B: 黑胶唱片 (PHOTOREALISTIC TURNTABLE + LUMINOUS ACTIVE LYRIC)
+               --------------------------------------------------------------- */
+            <div className="relative z-10 flex-1 min-h-0 flex flex-col items-center justify-between px-6 pb-7 pt-2 max-w-[1440px] w-full mx-auto">
+              <div className="flex-1 flex flex-col items-center justify-center relative w-full">
+                <NeteaseVinylTurntable
+                  track={currentTrack}
                   isPlaying={isPlaying}
-                  className="w-10 h-10 rounded-full object-cover ring-1 ring-white/25 shrink-0 shadow-md"
+                  variant="vinyl"
+                  vinylPlatterStyle={vinylPlatterStyle}
+                  onTogglePlatterStyle={handleTogglePlatterStyle}
+                  onNextTrack={nextTrack}
+                  onPrevTrack={prevTrack}
                 />
-                <div className="min-w-0 flex-1">
-                  <div className="text-[14px] font-bold !text-white truncate">
+
+                <div className="mt-7 text-center max-w-2xl space-y-1">
+                  <div className="text-[22px] sm:text-[26px] font-bold !text-white tracking-tight">
                     {currentTrack.title}
                   </div>
-                  <div className="text-[11.5px] !text-white/60 truncate">
+                  <div className="text-[13px] !text-white/52 font-medium">
                     {currentTrack.artists.join(' / ')}
+                    {currentTrack.album ? ` · ${currentTrack.album}` : ''}
                   </div>
+
+                  {currentActiveLine && (
+                    <div className="pt-3.5 text-[21px] sm:text-[25px] font-bold tracking-tight !text-white">
+                      {currentActiveLine.romanization && showRomanization && (
+                        <div className="text-[12px] font-mono-tabular !text-white/50 font-normal mb-1 tracking-wide">
+                          {currentActiveLine.romanization}
+                        </div>
+                      )}
+                      <LyricLineText
+                        line={currentActiveLine}
+                        isActiveLine={true}
+                      />
+                      {currentActiveLine.translation && showTranslation && (
+                        <div className="text-[14px] !text-white/62 font-normal mt-1">
+                          {currentActiveLine.translation}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-5">
-                <button
-                  onClick={prevTrack}
-                  className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/85 hover:!text-white transition-transform active:scale-90 cursor-pointer"
-                >
-                  <SkipBack className="w-5 h-5 fill-current" />
-                </button>
-                <button
-                  onClick={togglePlay}
-                  className="w-12 h-12 rounded-full bg-white text-[#121216] flex items-center justify-center hover:scale-105 active:scale-95 transition-transform cursor-pointer shadow-[0_10px_28px_rgba(0,0,0,0.35)]"
-                >
-                  {isPlaying ? (
-                    <Pause className="w-5 h-5 fill-current" />
-                  ) : (
-                    <Play className="w-5 h-5 fill-current ml-0.5" />
-                  )}
-                </button>
-                <button
-                  onClick={nextTrack}
-                  className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/85 hover:!text-white transition-transform active:scale-90 cursor-pointer"
-                >
-                  <SkipForward className="w-5 h-5 fill-current" />
-                </button>
-              </div>
+              <div className="w-full max-w-[580px] space-y-2 pt-2">
+                <StageScrubberRow
+                  durationSeconds={currentTrack.durationSeconds}
+                  seekToMs={seekToMs}
+                  qualityCaption={qualityCaption}
+                />
 
-              <div className="hidden sm:flex items-center justify-end gap-3 w-52">
-                <button
-                  onClick={cyclePlayMode}
-                  title={
-                    playMode === 'sequential'
-                      ? '列表循环'
-                      : playMode === 'repeat_one'
-                      ? '单曲循环'
-                      : '随机播放'
-                  }
-                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/65 hover:!text-white transition-colors cursor-pointer shrink-0"
-                >
-                  {playMode === 'shuffle' ? (
-                    <Shuffle className="w-4 h-4" />
-                  ) : playMode === 'repeat_one' ? (
-                    <Repeat1 className="w-4 h-4 text-[#FA2D48]" />
-                  ) : (
-                    <Repeat className="w-4 h-4" />
-                  )}
-                </button>
-                <button
-                  onClick={() => toggleFavorite(currentTrack.id)}
-                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer shrink-0"
-                  title="收藏至我喜欢"
-                >
-                  <Heart
-                    className={`w-4 h-4 ${
-                      currentTrack.isFavorite
-                        ? 'text-[#FA2D48] fill-current'
-                        : '!text-white/70 hover:!text-white'
-                    }`}
-                  />
-                </button>
-                <Volume2 className="w-4 h-4 !text-white/55 shrink-0" />
-                <div className="w-24">
-                  <SleekProgressBar
-                    percent={volume}
-                    onChangePercent={handleVolumePct}
-                    heightClass="h-1"
-                  />
+                <div className="flex items-center justify-between pt-0.5">
+                  <div className="flex items-center gap-1.5 w-36">
+                    <button
+                      type="button"
+                      onClick={() => toggleFavorite(currentTrack.id)}
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
+                      title="收藏"
+                    >
+                      <Heart
+                        className={`w-4 h-4 ${
+                          currentTrack.isFavorite
+                            ? 'text-[#FA2D48] fill-current'
+                            : '!text-white/55 hover:!text-white'
+                        }`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cyclePlayMode}
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer"
+                      title="切换播放模式"
+                    >
+                      {playMode === 'shuffle' ? (
+                        <Shuffle className="w-4 h-4" />
+                      ) : playMode === 'repeat_one' ? (
+                        <Repeat1 className="w-4 h-4 !text-white" />
+                      ) : (
+                        <Repeat className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-6">
+                    <button
+                      type="button"
+                      onClick={prevTrack}
+                      className="w-10 h-10 rounded-full hover:bg-white/[0.08] flex items-center justify-center !text-white/80 hover:!text-white transition-transform active:scale-90 cursor-pointer"
+                    >
+                      <SkipBack className="w-5 h-5 fill-current" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={togglePlay}
+                      className="w-12 h-12 rounded-full bg-white text-[#0E0E12] flex items-center justify-center hover:scale-105 active:scale-95 transition-transform cursor-pointer shadow-[0_10px_28px_rgba(0,0,0,0.4)]"
+                    >
+                      {isPlaying ? (
+                        <Pause className="w-5 h-5 fill-current" />
+                      ) : (
+                        <Play className="w-5 h-5 fill-current ml-0.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={nextTrack}
+                      className="w-10 h-10 rounded-full hover:bg-white/[0.08] flex items-center justify-center !text-white/80 hover:!text-white transition-transform active:scale-90 cursor-pointer"
+                    >
+                      <SkipForward className="w-5 h-5 fill-current" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 w-36">
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      className="!text-white/55 hover:!text-white cursor-pointer shrink-0"
+                      title={volume === 0 ? '取消静音' : '静音'}
+                    >
+                      {volume === 0 ? (
+                        <VolumeX className="w-4 h-4" />
+                      ) : (
+                        <Volume2 className="w-4 h-4" />
+                      )}
+                    </button>
+                    <div className="w-20">
+                      <SleekProgressBar
+                        percent={volume}
+                        onChangePercent={handleVolumePct}
+                        heightClass="h-[3px]"
+                        ariaLabel="音量"
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
-      ) : (
-        /* -------------------------------------------------------------------
-           MODE A: 默认组合 (BALANCED WIDESCREEN SPLIT STAGE)
-           ------------------------------------------------------------------- */
-        <div className="relative z-10 flex-1 min-h-0 flex flex-col-reverse lg:grid lg:grid-cols-[minmax(380px,44%)_1fr] gap-6 lg:gap-20 xl:gap-28 2xl:gap-36 items-center px-6 sm:px-10 lg:px-16 xl:px-24 2xl:px-32 max-w-[1780px] w-full mx-auto overflow-hidden">
-          <div className="w-full flex flex-col items-center justify-center shrink-0 pb-2 lg:pb-0">
-            <div className="hidden lg:flex relative items-center justify-center pt-2 pb-2">
-              <NeteaseVinylTurntable
-                track={currentTrack}
-                isPlaying={isPlaying}
-                variant="combo"
-                vinylPlatterStyle={vinylPlatterStyle}
-                onTogglePlatterStyle={handleTogglePlatterStyle}
-                onNextTrack={nextTrack}
-                onPrevTrack={prevTrack}
-              />
-            </div>
-
-            <div className="mt-2 lg:mt-6 w-full max-w-[500px] lg:max-w-[390px] space-y-2.5 lg:space-y-3.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <div className="lg:hidden w-11 h-11 rounded-full overflow-hidden ring-1 ring-white/20 shrink-0 shadow-md">
-                    <SpinningCoverImage
-                      src={currentTrack.coverUrl}
-                      alt={currentTrack.title}
-                      isPlaying={isPlaying}
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h1 className="text-[19px] sm:text-[21px] lg:text-[23px] font-bold !text-white truncate tracking-tight">
-                      {currentTrack.title}
-                    </h1>
-                    <p className="text-[13px] sm:text-[14px] !text-white/65 truncate mt-0.5">
-                      {currentTrack.artists.join(' / ')} — {currentTrack.album}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="px-2 py-0.5 rounded bg-white/[0.1] border border-white/[0.12] text-[10px] font-mono-tabular font-medium !text-white/80">
-                    SQ 无损
-                  </span>
+          ) : layoutMode === 'lyrics' ? (
+            /* ---------------------------------------------------------------
+               MODE C: 纯歌词 (APPLE MUSIC CONCERT HALL HIERARCHY)
+               --------------------------------------------------------------- */
+            <div className="relative z-10 flex-1 min-h-0 flex flex-col items-center justify-between px-4 sm:px-12 xl:px-24 pb-7 max-w-[1560px] w-full mx-auto overflow-hidden">
+              {isUserScrolling && currentTrack.lyrics.length > 0 && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20">
                   <button
-                    onClick={() => toggleFavorite(currentTrack.id)}
-                    className="w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.15] flex items-center justify-center transition-transform active:scale-90 cursor-pointer"
-                    title="收藏至我喜欢"
+                    type="button"
+                    onClick={resumeLyricFollow}
+                    className="px-3.5 py-1.5 rounded-full bg-black/60 backdrop-blur-md border border-white/12 text-[11.5px] font-medium !text-white/90 hover:!text-white flex items-center gap-1.5 shadow-lg cursor-pointer"
                   >
-                    <Heart
-                      className={`w-4 h-4 ${
-                        currentTrack.isFavorite
-                          ? 'text-[#FA2D48] fill-current'
-                          : '!text-white/75'
-                      }`}
-                    />
+                    <RotateCcw className="w-3 h-3" />
+                    <span>恢复歌词同步</span>
                   </button>
                 </div>
-              </div>
+              )}
 
-              <StageScrubberRow
-                durationSeconds={currentTrack.durationSeconds}
-                seekToMs={seekToMs}
-              />
-
-              <div className="flex items-center justify-between px-1">
-                <button
-                  onClick={cyclePlayMode}
-                  title={
-                    playMode === 'sequential'
-                      ? '列表循环'
-                      : playMode === 'repeat_one'
-                      ? '单曲循环'
-                      : '随机播放'
-                  }
-                  className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/65 hover:!text-white transition-colors cursor-pointer"
-                >
-                  {playMode === 'shuffle' ? (
-                    <Shuffle className="w-4 h-4" />
-                  ) : playMode === 'repeat_one' ? (
-                    <Repeat1 className="w-4 h-4 text-[#FA2D48]" />
-                  ) : (
-                    <Repeat className="w-4 h-4" />
-                  )}
-                </button>
-
-                <button
-                  onClick={prevTrack}
-                  className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/85 hover:!text-white transition-transform active:scale-90 cursor-pointer"
-                >
-                  <SkipBack className="w-5 h-5 fill-current" />
-                </button>
-
-                <button
-                  onClick={togglePlay}
-                  className="w-12 h-12 lg:w-14 lg:h-14 rounded-full bg-white hover:scale-105 active:scale-95 text-[#121216] shadow-[0_10px_28px_rgba(0,0,0,0.35)] flex items-center justify-center transition-transform cursor-pointer"
-                >
-                  {isPlaying ? (
-                    <Pause className="w-5 h-5 fill-current" />
-                  ) : (
-                    <Play className="w-5 h-5 fill-current ml-0.5" />
-                  )}
-                </button>
-
-                <button
-                  onClick={nextTrack}
-                  className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/85 hover:!text-white transition-transform active:scale-90 cursor-pointer"
-                >
-                  <SkipForward className="w-5 h-5 fill-current" />
-                </button>
-
-                <button
-                  onClick={() => {
-                    setStageOpen(false);
-                    setActiveNav('settings');
-                  }}
-                  title="打开 10 段参量均衡器"
-                  className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center !text-white/65 hover:!text-white transition-colors cursor-pointer"
-                >
-                  <Sliders className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-3 px-2">
-                <Volume2 className="w-3.5 h-3.5 !text-white/50 shrink-0" />
-                <SleekProgressBar
-                  percent={volume}
-                  onChangePercent={handleVolumePct}
-                  heightClass="h-1"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Right Column: Pure-White Zero-FBO Composited Lyrics */}
-          <div
-            ref={scrollContainerRef}
-            onWheel={handleManualScrollActivity}
-            onTouchMove={handleManualScrollActivity}
-            style={{
-              maskImage:
-                'linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%)',
-              WebkitMaskImage:
-                'linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%)',
-            }}
-            className="w-full flex-1 min-h-0 lg:h-[600px] xl:h-[680px] overflow-y-auto pr-2 sm:pr-6 py-28 lg:py-56 flex flex-col space-y-5 lg:space-y-6 no-scrollbar relative"
-          >
-            {currentTrack.lyrics.map((line, index) => {
-              const isActiveLine = index === activeLineIndex;
-              const distance = Math.abs(index - activeLineIndex);
-              const opacityVal = isActiveLine
-                ? 0.98
-                : isUserScrolling
-                ? 0.68
-                : Math.max(0.18, 0.5 - distance * 0.11);
-
-              return (
-                <div
-                  key={index}
-                  ref={(el) => {
-                    lineRefs.current[index] = el;
-                  }}
-                  onClick={() => {
-                    setIsUserScrolling(false);
-                    seekToMs(line.timeMs);
-                  }}
-                  style={{
-                    opacity: opacityVal,
-                    transform: isActiveLine
-                      ? 'translate3d(0, 0, 0) scale(1.02)'
-                      : 'translate3d(0, 0, 0) scale(0.95)',
-                    transformOrigin: 'left center',
-                  }}
-                  className="group cursor-pointer transition-[transform,opacity] duration-300 ease-out hover:!opacity-95 py-2 px-3.5 -mx-3.5 rounded-2xl hover:bg-white/[0.04] flex items-center justify-between gap-4"
-                >
-                  <div className="min-w-0 flex-1">
-                    {line.romanization && showRomanization && (
-                      <div
-                        className={`text-[13px] font-medium mb-1 tracking-wide transition-colors ${
-                          isActiveLine ? '!text-white/80' : '!text-white/45'
-                        }`}
-                      >
-                        {line.romanization}
-                      </div>
-                    )}
-
-                    <div
-                      className={`font-bold leading-snug tracking-tight break-words ${
-                        isActiveLine
-                          ? 'text-[28px] xl:text-[34px] 2xl:text-[38px] !text-white'
-                          : 'text-[20px] xl:text-[24px] 2xl:text-[26px] !text-white/90'
-                      }`}
-                    >
-                      <LyricLineText line={line} isActiveLine={isActiveLine} />
+              <div
+                ref={scrollContainerRef}
+                onWheel={handleManualScrollActivity}
+                onTouchMove={handleManualScrollActivity}
+                style={{
+                  maskImage:
+                    'linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%)',
+                  WebkitMaskImage:
+                    'linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%)',
+                }}
+                className="w-full flex-1 min-h-0 overflow-y-auto py-36 sm:py-52 px-4 sm:px-10 flex flex-col items-center text-center space-y-6 sm:space-y-7 no-scrollbar"
+              >
+                {currentTrack.lyrics.length === 0 ? (
+                  <div className="my-auto py-16 space-y-2 text-center">
+                    <div className="text-[28px] sm:text-[34px] font-bold !text-white">
+                      纯音乐，敬请聆听
                     </div>
+                    <div className="text-[14px] !text-white/50">
+                      {currentTrack.title} · {currentTrack.artists.join(' / ')}
+                    </div>
+                  </div>
+                ) : (
+                  currentTrack.lyrics.map((line, index) => {
+                    const isActiveLine = index === activeLineIndex;
+                    const distance = Math.abs(index - activeLineIndex);
+                    const opacityVal = isActiveLine
+                      ? 1
+                      : isUserScrolling
+                      ? 0.68
+                      : distance === 1
+                      ? 0.38
+                      : distance === 2
+                      ? 0.28
+                      : 0.2;
+                    const opticalBlur =
+                      !isActiveLine && !isUserScrolling && distance >= 2
+                        ? `blur(${Math.min(1.4, (distance - 1) * 0.45).toFixed(2)}px)`
+                        : 'none';
 
-                    {line.translation && showTranslation && (
+                    return (
                       <div
-                        className={`text-[14px] xl:text-[16px] mt-1 font-normal transition-colors ${
-                          isActiveLine ? '!text-white/75' : '!text-white/45'
-                        }`}
+                        key={index}
+                        ref={(el) => {
+                          lineRefs.current[index] = el;
+                        }}
+                        onClick={() => {
+                          resumeLyricFollow();
+                          seekToMs(Math.max(0, line.timeMs - lyricOffsetMs));
+                        }}
+                        style={{
+                          opacity: opacityVal,
+                          filter: opticalBlur,
+                          transform: isActiveLine
+                            ? 'translate3d(0, 0, 0) scale(1)'
+                            : 'translate3d(0, 0, 0) scale(0.84)',
+                          transformOrigin: 'center center',
+                        }}
+                        className="group cursor-pointer max-w-3xl transition-[transform,opacity,filter] duration-350 ease-out hover:!opacity-95 hover:!filter-none py-1.5 px-5 rounded-xl"
                       >
-                        {line.translation}
+                        {line.romanization && showRomanization && (
+                          <div
+                            className={`text-[13px] sm:text-[14px] font-mono-tabular mb-1 tracking-wide ${
+                              isActiveLine ? '!text-white/75' : '!text-white/55'
+                            }`}
+                          >
+                            {line.romanization}
+                          </div>
+                        )}
+
+                        <div className="text-[28px] sm:text-[36px] xl:text-[44px] font-extrabold leading-[1.22] tracking-[-0.02em] break-words !text-white">
+                          <LyricLineText line={line} isActiveLine={isActiveLine} />
+                        </div>
+
+                        {line.translation && showTranslation && (
+                          <div
+                            className={`text-[15px] sm:text-[17px] mt-1.5 font-normal ${
+                              isActiveLine ? '!text-white/78' : '!text-white/60'
+                            }`}
+                          >
+                            {line.translation}
+                          </div>
+                        )}
                       </div>
-                    )}
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="w-full max-w-[660px] space-y-2 pt-2">
+                <StageScrubberRow
+                  durationSeconds={currentTrack.durationSeconds}
+                  seekToMs={seekToMs}
+                  qualityCaption={qualityCaption}
+                />
+
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-3 min-w-0 w-52">
+                    <img
+                      src={currentTrack.coverUrl}
+                      alt={currentTrack.title}
+                      decoding="async"
+                      className="w-10 h-10 rounded-lg object-cover ring-1 ring-white/15 shrink-0 shadow-md"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13.5px] font-semibold !text-white truncate">
+                        {currentTrack.title}
+                      </div>
+                      <div className="text-[11.5px] !text-white/52 truncate">
+                        {currentTrack.artists.join(' / ')}
+                      </div>
+                    </div>
                   </div>
 
-                  <span className="opacity-0 group-hover:opacity-100 text-[11px] font-mono-tabular px-2.5 py-0.5 rounded-full bg-white/15 !text-white/90 shrink-0 transition-opacity flex items-center gap-1">
-                    <Play className="w-2.5 h-2.5 fill-current" />
-                    <span>{formatDuration(Math.floor(line.timeMs / 1000))}</span>
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                  <div className="flex items-center gap-5">
+                    <button
+                      type="button"
+                      onClick={prevTrack}
+                      className="w-10 h-10 rounded-full hover:bg-white/[0.08] flex items-center justify-center !text-white/80 hover:!text-white transition-transform active:scale-90 cursor-pointer"
+                    >
+                      <SkipBack className="w-5 h-5 fill-current" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={togglePlay}
+                      className="w-12 h-12 rounded-full bg-white text-[#0E0E12] flex items-center justify-center hover:scale-105 active:scale-95 transition-transform cursor-pointer shadow-[0_10px_28px_rgba(0,0,0,0.4)]"
+                    >
+                      {isPlaying ? (
+                        <Pause className="w-5 h-5 fill-current" />
+                      ) : (
+                        <Play className="w-5 h-5 fill-current ml-0.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={nextTrack}
+                      className="w-10 h-10 rounded-full hover:bg-white/[0.08] flex items-center justify-center !text-white/80 hover:!text-white transition-transform active:scale-90 cursor-pointer"
+                    >
+                      <SkipForward className="w-5 h-5 fill-current" />
+                    </button>
+                  </div>
 
-      <div className="relative z-10 pb-2" />
-        </>
+                  <div className="hidden sm:flex items-center justify-end gap-2.5 w-52">
+                    <button
+                      type="button"
+                      onClick={cyclePlayMode}
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer shrink-0"
+                    >
+                      {playMode === 'shuffle' ? (
+                        <Shuffle className="w-4 h-4" />
+                      ) : playMode === 'repeat_one' ? (
+                        <Repeat1 className="w-4 h-4 !text-white" />
+                      ) : (
+                        <Repeat className="w-4 h-4" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleFavorite(currentTrack.id)}
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Heart
+                        className={`w-4 h-4 ${
+                          currentTrack.isFavorite
+                            ? 'text-[#FA2D48] fill-current'
+                            : '!text-white/55 hover:!text-white'
+                        }`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      className="!text-white/55 hover:!text-white cursor-pointer shrink-0"
+                    >
+                      {volume === 0 ? (
+                        <VolumeX className="w-4 h-4" />
+                      ) : (
+                        <Volume2 className="w-4 h-4" />
+                      )}
+                    </button>
+                    <div className="w-20">
+                      <SleekProgressBar
+                        percent={volume}
+                        onChangePercent={handleVolumePct}
+                        heightClass="h-[3px]"
+                        ariaLabel="音量"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* ---------------------------------------------------------------
+               MODE A: 默认组合 (APPLE MUSIC SPLIT STAGE + LUMINOUS WHITE LYRICS)
+               --------------------------------------------------------------- */
+            <div className="relative z-10 flex-1 min-h-0 flex flex-col-reverse lg:grid lg:grid-cols-[minmax(380px,43%)_1fr] gap-6 lg:gap-20 xl:gap-28 2xl:gap-34 items-center px-6 sm:px-10 lg:px-16 xl:px-24 2xl:px-32 max-w-[1760px] w-full mx-auto overflow-hidden">
+              <div className="w-full flex flex-col items-center justify-center shrink-0 pb-3 lg:pb-0">
+                <div className="hidden lg:flex relative items-center justify-center pt-2 pb-2">
+                  <NeteaseVinylTurntable
+                    track={currentTrack}
+                    isPlaying={isPlaying}
+                    variant="combo"
+                    vinylPlatterStyle={vinylPlatterStyle}
+                    onTogglePlatterStyle={handleTogglePlatterStyle}
+                    onNextTrack={nextTrack}
+                    onPrevTrack={prevTrack}
+                  />
+                </div>
+
+                <div className="mt-2 lg:mt-7 w-full max-w-[480px] lg:max-w-[392px] space-y-2.5 lg:space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="lg:hidden w-11 h-11 rounded-full overflow-hidden ring-1 ring-white/20 shrink-0 shadow-md">
+                        <SpinningCoverImage
+                          src={currentTrack.coverUrl}
+                          alt={currentTrack.title}
+                          isPlaying={isPlaying}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <h1 className="text-[19px] sm:text-[21px] lg:text-[22px] font-bold !text-white truncate tracking-tight">
+                          {currentTrack.title}
+                        </h1>
+                        <p className="text-[13px] !text-white/55 truncate mt-0.5">
+                          {currentTrack.artists.join(' / ')}
+                          {currentTrack.album ? ` · ${currentTrack.album}` : ''}
+                        </p>
+                        <p className="text-[11px] font-mono-tabular tabular-nums !text-white/40 truncate mt-1">
+                          {qualityCaption}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleFavorite(currentTrack.id)}
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center transition-transform active:scale-90 cursor-pointer shrink-0 mt-0.5"
+                      title="收藏"
+                    >
+                      <Heart
+                        className={`w-4 h-4 ${
+                          currentTrack.isFavorite
+                            ? 'text-[#FA2D48] fill-current'
+                            : '!text-white/55 hover:!text-white'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <StageScrubberRow
+                    durationSeconds={currentTrack.durationSeconds}
+                    seekToMs={seekToMs}
+                  />
+
+                  <div className="flex items-center justify-between px-0.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={cyclePlayMode}
+                      title={
+                        playMode === 'sequential'
+                          ? '列表循环'
+                          : playMode === 'repeat_one'
+                          ? '单曲循环'
+                          : '随机播放'
+                      }
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/50 hover:!text-white transition-colors cursor-pointer"
+                    >
+                      {playMode === 'shuffle' ? (
+                        <Shuffle className="w-4 h-4" />
+                      ) : playMode === 'repeat_one' ? (
+                        <Repeat1 className="w-4 h-4 !text-white" />
+                      ) : (
+                        <Repeat className="w-4 h-4" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={prevTrack}
+                      className="w-10 h-10 rounded-full hover:bg-white/[0.08] flex items-center justify-center !text-white/80 hover:!text-white transition-transform active:scale-90 cursor-pointer"
+                    >
+                      <SkipBack className="w-5 h-5 fill-current" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={togglePlay}
+                      className="w-12 h-12 lg:w-13 lg:h-13 rounded-full bg-white hover:scale-105 active:scale-95 text-[#0E0E12] shadow-[0_10px_28px_rgba(0,0,0,0.4)] flex items-center justify-center transition-transform cursor-pointer"
+                    >
+                      {isPlaying ? (
+                        <Pause className="w-5 h-5 fill-current" />
+                      ) : (
+                        <Play className="w-5 h-5 fill-current ml-0.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={nextTrack}
+                      className="w-10 h-10 rounded-full hover:bg-white/[0.08] flex items-center justify-center !text-white/80 hover:!text-white transition-transform active:scale-90 cursor-pointer"
+                    >
+                      <SkipForward className="w-5 h-5 fill-current" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleEditorialOpenEq}
+                      title="打开均衡器"
+                      className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/50 hover:!text-white transition-colors cursor-pointer"
+                    >
+                      <Sliders className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-3 px-1">
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      className="!text-white/50 hover:!text-white cursor-pointer shrink-0"
+                      title={volume === 0 ? '取消静音' : '静音'}
+                    >
+                      {volume === 0 ? (
+                        <VolumeX className="w-3.5 h-3.5" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <SleekProgressBar
+                      percent={volume}
+                      onChangePercent={handleVolumePct}
+                      heightClass="h-[3px]"
+                      ariaLabel="音量"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Column: Apple Music-Grade Luminous White Lyrics + Depth-of-Field Recede */}
+              <div className="relative w-full flex-1 min-h-0 lg:h-[610px] xl:h-[690px] flex flex-col">
+                {isUserScrolling && currentTrack.lyrics.length > 0 && (
+                  <div className="absolute top-2 left-0 z-20">
+                    <button
+                      type="button"
+                      onClick={resumeLyricFollow}
+                      className="px-3 py-1 rounded-full bg-black/60 backdrop-blur-md border border-white/12 text-[11px] font-medium !text-white/90 hover:!text-white flex items-center gap-1.5 shadow-lg cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>恢复歌词同步</span>
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  ref={scrollContainerRef}
+                  onWheel={handleManualScrollActivity}
+                  onTouchMove={handleManualScrollActivity}
+                  style={{
+                    maskImage:
+                      'linear-gradient(to bottom, transparent 0%, black 13%, black 87%, transparent 100%)',
+                    WebkitMaskImage:
+                      'linear-gradient(to bottom, transparent 0%, black 13%, black 87%, transparent 100%)',
+                  }}
+                  className="w-full flex-1 min-h-0 overflow-y-auto pr-2 sm:pr-6 py-28 lg:py-56 flex flex-col space-y-6 lg:space-y-7 no-scrollbar relative"
+                >
+                  {currentTrack.lyrics.length === 0 ? (
+                    <div className="my-auto py-12 space-y-2">
+                      <div className="text-[28px] sm:text-[34px] font-bold !text-white">
+                        纯音乐，敬请聆听
+                      </div>
+                      <div className="text-[14px] !text-white/50">
+                        {currentTrack.title} · {currentTrack.artists.join(' / ')}
+                      </div>
+                    </div>
+                  ) : (
+                    currentTrack.lyrics.map((line, index) => {
+                      const isActiveLine = index === activeLineIndex;
+                      const distance = Math.abs(index - activeLineIndex);
+                      const opacityVal = isActiveLine
+                        ? 1
+                        : isUserScrolling
+                        ? 0.68
+                        : distance === 1
+                        ? 0.38
+                        : distance === 2
+                        ? 0.28
+                        : 0.2;
+                      const opticalBlur =
+                        !isActiveLine && !isUserScrolling && distance >= 2
+                          ? `blur(${Math.min(1.4, (distance - 1) * 0.45).toFixed(2)}px)`
+                          : 'none';
+
+                      return (
+                        <div
+                          key={index}
+                          ref={(el) => {
+                            lineRefs.current[index] = el;
+                          }}
+                          onClick={() => {
+                            resumeLyricFollow();
+                            seekToMs(Math.max(0, line.timeMs - lyricOffsetMs));
+                          }}
+                          style={{
+                            opacity: opacityVal,
+                            filter: opticalBlur,
+                            transform: isActiveLine
+                              ? 'translate3d(0, 0, 0) scale(1)'
+                              : 'translate3d(0, 0, 0) scale(0.84)',
+                            transformOrigin: 'left center',
+                          }}
+                          className="group cursor-pointer transition-[transform,opacity,filter] duration-350 ease-out hover:!opacity-95 hover:!filter-none py-1.5 px-3 -mx-3 rounded-xl flex items-center justify-between gap-4"
+                        >
+                          <div className="min-w-0 flex-1">
+                            {line.romanization && showRomanization && (
+                              <div
+                                className={`text-[12.5px] font-mono-tabular mb-1 tracking-wide ${
+                                  isActiveLine ? '!text-white/75' : '!text-white/55'
+                                }`}
+                              >
+                                {line.romanization}
+                              </div>
+                            )}
+
+                            <div className="text-[27px] xl:text-[33px] 2xl:text-[37px] font-extrabold leading-[1.22] tracking-[-0.02em] break-words !text-white">
+                              <LyricLineText line={line} isActiveLine={isActiveLine} />
+                            </div>
+
+                            {line.translation && showTranslation && (
+                              <div
+                                className={`text-[14.5px] xl:text-[16px] mt-1.5 font-normal ${
+                                  isActiveLine ? '!text-white/78' : '!text-white/60'
+                                }`}
+                              >
+                                {line.translation}
+                              </div>
+                            )}
+                          </div>
+
+                          <span className="opacity-0 group-hover:opacity-100 text-[11px] font-mono-tabular tabular-nums !text-white/65 shrink-0 transition-opacity flex items-center gap-1">
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                            <span>
+                              {formatTransportTime(Math.floor(line.timeMs / 1000))}
+                            </span>
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+          </motion.div>
+
+          <div className="relative z-10 pb-2" />
+        </motion.div>
       )}
     </div>
   );
@@ -1961,8 +2630,25 @@ export const AmbientLyricStage: React.FC = () => {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-between overflow-hidden select-none bg-[#0A0A0E] animate-in fade-in duration-200">
-      <ActiveStageBody isStageOpen={isStageOpen} />
-    </div>
+    <motion.div
+      layoutId="player-morph-shell"
+      style={{ borderRadius: 0 }}
+      transition={{
+        type: 'spring',
+        stiffness: 340,
+        damping: 34,
+        mass: 0.9,
+      }}
+      className="fixed inset-0 z-50 flex flex-col justify-between overflow-hidden select-none bg-[#09090C]"
+    >
+      <motion.div
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ duration: 0.22, delay: 0.06 }}
+        className="w-full h-full flex flex-col justify-between"
+      >
+        <ActiveStageBody isStageOpen={isStageOpen} />
+      </motion.div>
+    </motion.div>
   );
 };

@@ -1,144 +1,142 @@
-import React, { useState } from 'react';
-import {
-  Heart,
-  Clock,
-  FolderOpen,
-  QrCode,
-  RefreshCw,
-  Disc3,
-} from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import { Play, Trash2 } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
 import { TrackTable } from '../components/TrackTable';
+import {
+  setLibrarySubTab,
+  useLibrarySubTab,
+} from '../components/shell/libraryViewTab';
 
 export const HistoryView: React.FC = () => {
   const tracks = usePlayerStore((s) => s.tracks);
+  const activeSourceFilter = usePlayerStore((s) => s.activeSourceFilter);
   const historyTrackIds = usePlayerStore((s) => s.historyTrackIds);
-  const playlists = usePlayerStore((s) => s.playlists);
-  const sources = usePlayerStore((s) => s.sources);
-  const triggerHuaweiSync = usePlayerStore((s) => s.triggerHuaweiSync);
-  const setHuaweiAuthModalOpen = usePlayerStore((s) => s.setHuaweiAuthModalOpen);
-  const scanLocalFolder = usePlayerStore((s) => s.scanLocalFolder);
+  const clearHistory = usePlayerStore((s) => s.clearHistory);
+  const playTrackList = usePlayerStore((s) => s.playTrackList);
 
-  const [activeTab, setActiveTab] = useState<'favorites' | 'recent'>('favorites');
+  const activeTab = useLibrarySubTab();
+  const [confirmClear, setConfirmClear] = useState(false);
 
-  const huaweiSource = sources.find((s) => s.id === 'huawei')!;
-  const favoriteTracks = tracks.filter((t) => t.isFavorite);
-  const recentTracks = historyTrackIds
-    .map((id) => tracks.find((t) => t.id === id))
-    .filter((t): t is NonNullable<typeof t> => Boolean(t));
+  const sourceFilteredTracks = useMemo(
+    () =>
+      activeSourceFilter === 'all'
+        ? tracks
+        : tracks.filter((t) =>
+            t.bindings.some((b) => b.source === activeSourceFilter)
+          ),
+    [tracks, activeSourceFilter]
+  );
+
+  const favoriteTracks = useMemo(
+    () => sourceFilteredTracks.filter((t) => t.isFavorite),
+    [sourceFilteredTracks]
+  );
+
+  const recentTracks = useMemo(() => {
+    const map = new Map(sourceFilteredTracks.map((t) => [t.id, t]));
+    return historyTrackIds
+      .map((id) => map.get(id))
+      .filter((t): t is NonNullable<typeof t> => Boolean(t));
+  }, [sourceFilteredTracks, historyTrackIds]);
+
+  const activeList = activeTab === 'favorites' ? favoriteTracks : recentTracks;
 
   return (
-    <div className="space-y-6">
-      {/* HarmonyOS NEXT Personal Profile Header Card */}
-      <div className="p-6 rounded-[24px] surface-bento flex flex-col sm:flex-row items-start sm:items-center justify-between gap-5">
-        <div className="flex items-center gap-4">
-          <div className="w-14 h-14 rounded-full bg-gradient-to-br from-[#FA2D48] to-[#C20018] flex items-center justify-center text-lg font-bold !text-white shadow-md ring-2 ring-white/20 shrink-0">
-            华
-          </div>
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-[19px] font-bold text-white">
-                {huaweiSource.loggedIn
-                  ? huaweiSource.accountName
-                  : '华为音乐账号 · 未连接'}
-              </h2>
-              <span className="px-2.5 py-0.5 rounded-full bg-[#FA2D48]/15 text-[#FA2D48] text-[10.5px] font-semibold">
-                {huaweiSource.loggedIn ? 'Hi-Res 会员曲库已挂载' : '支持扫码直连'}
-              </span>
-            </div>
-            <p className="text-[12.5px] text-white/55 mt-1">
-              已收录 {favoriteTracks.length} 首我喜欢 · {playlists.length} 个歌单 ·{' '}
-              {recentTracks.length} 首最近播放
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2.5 flex-wrap">
+    <div className="space-y-5 select-none">
+      {/* Borderless Pill Switcher */}
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <div className="flex items-center gap-2">
           <button
-            onClick={scanLocalFolder}
-            className="h-9 px-4 rounded-full btn-harmony-secondary text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
+            type="button"
+            onClick={() => setLibrarySubTab('favorites')}
+            className={`px-4 py-1.5 rounded-full text-[14px] flex items-center gap-2 transition-colors cursor-pointer ${
+              activeTab === 'favorites'
+                ? 'font-semibold bg-[var(--theme-text)] text-[var(--theme-surface)]'
+                : 'font-medium text-[var(--theme-secondary)] hover:text-[var(--theme-text)] hover:bg-[var(--theme-subtle)]'
+            }`}
           >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span>扫描本地无损目录</span>
+            <span>红心收藏</span>
+            <span className="text-[12px] font-mono-tabular opacity-75">
+              {favoriteTracks.length}
+            </span>
           </button>
 
-          {huaweiSource.loggedIn ? (
-            <button
-              onClick={triggerHuaweiSync}
-              className="h-9 px-4 rounded-full btn-harmony-secondary text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>同步云端资产</span>
-            </button>
-          ) : (
-            <button
-              onClick={() => setHuaweiAuthModalOpen(true)}
-              className="h-9 px-4 rounded-full btn-harmony-primary text-[12.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
-            >
-              <QrCode className="w-3.5 h-3.5" />
-              <span>扫码登录华为音乐</span>
-            </button>
+          <button
+            type="button"
+            onClick={() => setLibrarySubTab('recent')}
+            className={`px-4 py-1.5 rounded-full text-[14px] flex items-center gap-2 transition-colors cursor-pointer ${
+              activeTab === 'recent'
+                ? 'font-semibold bg-[var(--theme-text)] text-[var(--theme-surface)]'
+                : 'font-medium text-[var(--theme-secondary)] hover:text-[var(--theme-text)] hover:bg-[var(--theme-subtle)]'
+            }`}
+          >
+            <span>最近播放</span>
+            <span className="text-[12px] font-mono-tabular opacity-75">
+              {recentTracks.length}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {activeTab === 'recent' && recentTracks.length > 0 && (
+            <>
+              {confirmClear ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearHistory();
+                      setConfirmClear(false);
+                    }}
+                    className="h-8 px-3 rounded-[9px] bg-red-500 hover:bg-red-600 !text-white text-[12px] font-medium cursor-pointer"
+                  >
+                    确认清空
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClear(false)}
+                    className="h-8 px-2.5 rounded-[9px] btn-harmony-secondary text-[12px] cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(true)}
+                  className="h-8 px-3 rounded-[9px] btn-harmony-secondary text-[12px] font-medium flex items-center gap-1.5 text-[var(--theme-secondary)] hover:text-[var(--theme-text)] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>清空记录</span>
+                </button>
+              )}
+            </>
           )}
+
+          <button
+            type="button"
+            disabled={activeList.length === 0}
+            onClick={() => playTrackList(activeList, 0, false)}
+            className="h-8 px-4 rounded-[9px] btn-harmony-primary disabled:opacity-40 text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>播放全部</span>
+          </button>
         </div>
       </div>
 
-      {/* 3 HarmonyOS Quick Stat Capsules */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <button
-          onClick={() => setActiveTab('favorites')}
-          className={`p-4 rounded-[20px] surface-bento flex items-center justify-between text-left cursor-pointer transition-all ${
-            activeTab === 'favorites' ? 'ring-2 ring-[#FA2D48]' : ''
-          }`}
+      <AnimatePresence mode="wait">
+        <motion.div
+          key={activeTab}
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -6 }}
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
         >
-          <div>
-            <div className="text-[12px] text-white/55 font-medium">我喜欢</div>
-            <div className="text-2xl font-bold font-mono-tabular text-white mt-0.5">
-              {favoriteTracks.length} <span className="text-xs font-normal">首</span>
-            </div>
-          </div>
-          <div className="w-10 h-10 rounded-full bg-[#FA2D48]/15 flex items-center justify-center text-[#FA2D48]">
-            <Heart className="w-5 h-5 fill-current" />
-          </div>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('recent')}
-          className={`p-4 rounded-[20px] surface-bento flex items-center justify-between text-left cursor-pointer transition-all ${
-            activeTab === 'recent' ? 'ring-2 ring-[#FA2D48]' : ''
-          }`}
-        >
-          <div>
-            <div className="text-[12px] text-white/55 font-medium">最近播放</div>
-            <div className="text-2xl font-bold font-mono-tabular text-white mt-0.5">
-              {recentTracks.length} <span className="text-xs font-normal">首</span>
-            </div>
-          </div>
-          <div className="w-10 h-10 rounded-full bg-white/[0.08] flex items-center justify-center text-white/80">
-            <Clock className="w-5 h-5" />
-          </div>
-        </button>
-
-        <div className="p-4 rounded-[20px] surface-bento flex items-center justify-between">
-          <div>
-            <div className="text-[12px] text-white/55 font-medium">
-              Audio Vivid 空间音频
-            </div>
-            <div className="text-[15px] font-bold text-white mt-1">
-              FLAC 24bit / 96kHz
-            </div>
-          </div>
-          <div className="w-10 h-10 rounded-full bg-white/[0.08] flex items-center justify-center text-white/80">
-            <Disc3 className="w-5 h-5" />
-          </div>
-        </div>
-      </div>
-
-      {/* Track List Container */}
-      <div className="p-5 rounded-[24px] surface-bento">
-        <TrackTable
-          tracks={activeTab === 'favorites' ? favoriteTracks : recentTracks}
-        />
-      </div>
+          <TrackTable tracks={activeList} />
+        </motion.div>
+      </AnimatePresence>
     </div>
   );
 };
