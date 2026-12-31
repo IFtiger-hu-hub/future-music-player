@@ -738,26 +738,28 @@ export const EditorialStageView: React.FC<EditorialStageViewProps> = memo(({
       />
 
       {/* =====================================================================
-          1. WHISPER-QUIET MINIMAL TOP NAVIGATION (NO FLOATING PILL SOUP)
+          1. TRUE OVERLAY IMMERSIVE TOP NAVIGATION (ABSOLUTE, AUTO-HIDES)
          ===================================================================== */}
       <header
-        className={`relative z-30 px-6 sm:px-10 xl:px-14 pt-4 pb-2 grid grid-cols-[1fr_auto_1fr] items-center gap-3 transition-opacity duration-500 shrink-0 ${
+        className={`absolute top-0 inset-x-0 z-30 px-6 sm:px-10 xl:px-14 pt-4 pb-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3 transition-all duration-400 ease-out ${
           hudIdle && !settingsOpen
-            ? 'opacity-20 hover:opacity-100 focus-within:opacity-100'
-            : 'opacity-100'
+            ? 'opacity-0 -translate-y-3 pointer-events-none'
+            : 'opacity-100 translate-y-0'
         }`}
       >
-        {/* Left: Dismiss Chevron + Quiet Mode Switcher */}
+        {/* Left: Dismiss Chevron (Hidden while OS-fullscreen) + Quiet Mode Switcher */}
         <div className="flex items-center gap-3 sm:gap-5 justify-start min-w-0">
-          <button
-            type="button"
-            onClick={onCloseStage}
-            title="收起播放舞台 (ESC)"
-            aria-label="收起播放舞台"
-            className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer shrink-0"
-          >
-            <ChevronDown className="w-5 h-5" />
-          </button>
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={onCloseStage}
+              title="收起播放舞台 (ESC)"
+              aria-label="收起播放舞台"
+              className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer shrink-0"
+            >
+              <ChevronDown className="w-5 h-5" />
+            </button>
+          )}
 
           <div
             role="group"

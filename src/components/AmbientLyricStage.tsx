@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo, memo } from 'react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { invoke } from '@tauri-apps/api/core';
+import { captureDockSnapshot, formatInsetClipPath } from './ui/dockRectBus';
+import { PRISM_SPRINGS } from './ui/ElasticLiquidMenu';
 import {
   ChevronDown,
   Play,
@@ -1444,18 +1446,18 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
     return () => window.removeEventListener('keydown', onKey);
   }, [isStageOpen, toggleFullscreen, handleSelectLayoutMode]);
 
-  // Auto-dim top chrome gently after 3.2s of pointer inactivity while playing
+  // Auto-hide top chrome completely after 1.8s of pointer inactivity (both playing & paused)
   const resetHudIdleTimer = useCallback(() => {
     setHudIdle((prev) => (prev ? false : prev));
     if (idleTimerRef.current !== null) {
       window.clearTimeout(idleTimerRef.current);
     }
-    if (isPlaying && !lyricOptionsOpen && !sourcePopoverOpen) {
+    if (!lyricOptionsOpen && !sourcePopoverOpen) {
       idleTimerRef.current = window.setTimeout(() => {
         setHudIdle(true);
-      }, 3200);
+      }, 1800);
     }
-  }, [isPlaying, lyricOptionsOpen, sourcePopoverOpen]);
+  }, [lyricOptionsOpen, sourcePopoverOpen]);
 
   useEffect(() => {
     resetHudIdleTimer();
@@ -1720,49 +1722,61 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
               />
             )}
 
-            {/* Single Subtle Ambient Halo */}
+            {/* Dual Counter-Drifting Liquid Aurora Orbs (Apple Music style living backdrop) */}
             <div
               style={{
                 willChange: isPlaying ? 'transform' : 'auto',
-                background: `radial-gradient(circle, ${glowColor} 0%, transparent 68%)`,
-                animation: 'subtleGlowDrift 22s ease-in-out infinite',
+                background: `radial-gradient(circle, ${glowColor} 0%, transparent 66%)`,
+                animation: 'subtleGlowDrift 20s ease-in-out infinite',
                 animationPlayState: isPlaying ? 'running' : 'paused',
                 transition: 'background 700ms ease',
               }}
-              className="absolute top-[10%] left-[18%] w-[64vw] h-[64vw] rounded-full pointer-events-none opacity-75"
+              className="absolute top-[4%] left-[10%] w-[68vw] h-[68vw] rounded-full pointer-events-none opacity-85 mix-blend-screen"
+            />
+            <div
+              style={{
+                willChange: isPlaying ? 'transform' : 'auto',
+                background: `radial-gradient(circle, ${c2} 0%, transparent 68%)`,
+                animation: 'subtleGlowDrift 26s ease-in-out infinite reverse',
+                animationPlayState: isPlaying ? 'running' : 'paused',
+                transition: 'background 700ms ease',
+              }}
+              className="absolute -bottom-[18%] right-[4%] w-[62vw] h-[62vw] rounded-full pointer-events-none opacity-60 mix-blend-screen blur-2xl"
             />
 
-            {/* High-Contrast Dark Optical Gallery Scrim (Prevents muddy brown washout) */}
+            {/* Luminous Cinema Vignette (Preserves rich artwork hue while locking lyric readability) */}
             <div
               className="absolute inset-0"
               style={{
                 background:
-                  'radial-gradient(circle at 38% 46%, rgba(8, 8, 12, 0.42) 0%, rgba(7, 7, 10, 0.68) 100%)',
+                  'radial-gradient(circle at 42% 46%, rgba(8, 8, 14, 0.22) 0%, rgba(5, 5, 9, 0.54) 100%)',
               }}
             />
           </div>
 
           {/* =================================================================
-              1. WHISPER-QUIET BORDERLESS TOP CHROME (AUTO-DIMMING, ZERO PILL SOUP)
+              1. TRUE OVERLAY IMMERSIVE TOP CHROME (ABSOLUTE, AUTO-HIDES IN 1.8s)
              ================================================================= */}
           <header
-            className={`relative z-30 px-6 sm:px-10 xl:px-14 pt-4 pb-2 grid grid-cols-[1fr_auto_1fr] items-center gap-3 transition-opacity duration-500 shrink-0 ${
+            className={`absolute top-0 inset-x-0 z-30 px-6 sm:px-10 xl:px-14 pt-4 pb-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3 transition-all duration-400 ease-out ${
               hudIdle
-                ? 'opacity-20 hover:opacity-100 focus-within:opacity-100'
-                : 'opacity-100'
+                ? 'opacity-0 -translate-y-3 pointer-events-none'
+                : 'opacity-100 translate-y-0'
             }`}
           >
-            {/* Left: Quiet Dismiss Chevron + Inline Borderless Source Selector */}
+            {/* Left: Quiet Dismiss Chevron (Hidden while OS-fullscreen) + Inline Source Selector */}
             <div className="flex items-center gap-3 justify-start min-w-0">
-              <button
-                type="button"
-                onClick={handleCloseEditorialStage}
-                className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer shrink-0"
-                title="收起播放舞台 (ESC)"
-                aria-label="收起播放舞台"
-              >
-                <ChevronDown className="w-5 h-5" />
-              </button>
+              {!isFullscreen && (
+                <button
+                  type="button"
+                  onClick={handleCloseEditorialStage}
+                  className="w-8 h-8 rounded-lg hover:bg-white/[0.08] flex items-center justify-center !text-white/55 hover:!text-white transition-colors cursor-pointer shrink-0"
+                  title="收起播放舞台 (ESC)"
+                  aria-label="收起播放舞台"
+                >
+                  <ChevronDown className="w-5 h-5" />
+                </button>
+              )}
 
               <div ref={sourcePopoverRef} className="relative hidden md:block">
                 <button
@@ -2197,7 +2211,7 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
                       : 0.2;
                     const opticalBlur =
                       !isActiveLine && !isUserScrolling && distance >= 2
-                        ? `blur(${Math.min(1.4, (distance - 1) * 0.45).toFixed(2)}px)`
+                        ? `blur(${Math.min(2.2, (distance - 1) * 0.65).toFixed(2)}px)`
                         : 'none';
 
                     return (
@@ -2213,6 +2227,9 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
                         style={{
                           opacity: opacityVal,
                           filter: opticalBlur,
+                          textShadow: isActiveLine
+                            ? '0 0 28px rgba(255, 255, 255, 0.26)'
+                            : undefined,
                           transform: isActiveLine
                             ? 'translate3d(0, 0, 0) scale(1)'
                             : 'translate3d(0, 0, 0) scale(0.84)',
@@ -2550,7 +2567,7 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
                         : 0.2;
                       const opticalBlur =
                         !isActiveLine && !isUserScrolling && distance >= 2
-                          ? `blur(${Math.min(1.4, (distance - 1) * 0.45).toFixed(2)}px)`
+                          ? `blur(${Math.min(2.2, (distance - 1) * 0.65).toFixed(2)}px)`
                           : 'none';
 
                       return (
@@ -2566,6 +2583,9 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
                           style={{
                             opacity: opacityVal,
                             filter: opticalBlur,
+                            textShadow: isActiveLine
+                              ? '0 0 28px rgba(255, 255, 255, 0.26)'
+                              : undefined,
                             transform: isActiveLine
                               ? 'translate3d(0, 0, 0) scale(1)'
                               : 'translate3d(0, 0, 0) scale(0.84)',
@@ -2624,31 +2644,61 @@ const ActiveStageBody: React.FC<{ isStageOpen: boolean }> = ({ isStageOpen }) =>
 
 export const AmbientLyricStage: React.FC = () => {
   const isStageOpen = usePlayerStore((s) => s.isStageOpen);
+  const reduceMotion = useReducedMotion();
 
-  if (!isStageOpen) {
-    return null;
-  }
+  // Capture exact dock bounds right when stage opens/closes for zero-stretch clip-path reveal
+  const dockClip = useMemo(() => {
+    if (!isStageOpen) return formatInsetClipPath(captureDockSnapshot());
+    return formatInsetClipPath(captureDockSnapshot());
+  }, [isStageOpen]);
 
   return (
-    <motion.div
-      layoutId="player-morph-shell"
-      style={{ borderRadius: 0 }}
-      transition={{
-        type: 'spring',
-        stiffness: 340,
-        damping: 34,
-        mass: 0.9,
-      }}
-      className="fixed inset-0 z-50 flex flex-col justify-between overflow-hidden select-none bg-[#09090C]"
-    >
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ duration: 0.22, delay: 0.06 }}
-        className="w-full h-full flex flex-col justify-between"
-      >
-        <ActiveStageBody isStageOpen={isStageOpen} />
-      </motion.div>
-    </motion.div>
+    <AnimatePresence>
+      {isStageOpen && (
+        <motion.div
+          key="ambient-lyric-stage"
+          initial={
+            reduceMotion
+              ? { opacity: 0 }
+              : {
+                  clipPath: dockClip,
+                  opacity: 0.94,
+                }
+          }
+          animate={
+            reduceMotion
+              ? { opacity: 1 }
+              : {
+                  clipPath: 'inset(0px 0px 0px 0px round 0px)',
+                  opacity: 1,
+                }
+          }
+          exit={
+            reduceMotion
+              ? { opacity: 0 }
+              : {
+                  clipPath: formatInsetClipPath(captureDockSnapshot()),
+                  opacity: 0.72,
+                  transition: {
+                    clipPath: { duration: 0.3, ease: [0.32, 0.72, 0, 1] },
+                    opacity: { duration: 0.24, delay: 0.06 },
+                  },
+                }
+          }
+          transition={PRISM_SPRINGS.stageExpand}
+          style={{ willChange: 'clip-path, opacity' }}
+          className="fixed inset-0 z-50 flex flex-col justify-between overflow-hidden select-none bg-[#09090C]"
+        >
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: { duration: 0.22, delay: 0.05 } }}
+            exit={{ opacity: 0, transition: { duration: 0.1 } }}
+            className="w-full h-full flex flex-col justify-between"
+          >
+            <ActiveStageBody isStageOpen={isStageOpen} />
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion } from 'motion/react';
 import { SunMoon, Check, RotateCcw } from 'lucide-react';
 import { usePlayerStore } from '../../store/usePlayerStore';
 import { THEME_PALETTES, CUSTOM_ACCENT_SWATCHES } from '../../theme/palettes';
+import { ElasticLiquidPopover } from '../ui/ElasticLiquidMenu';
 
 export const ThemePopover: React.FC = () => {
   const themeId = usePlayerStore((s) => s.themeId);
@@ -79,21 +79,19 @@ export const ThemePopover: React.FC = () => {
 
       {typeof document !== 'undefined' &&
         createPortal(
-          <AnimatePresence>
-            {open && (
-              <motion.div
-                ref={popoverRef}
-                initial={{ opacity: 0, y: 4, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                transition={{ duration: 0.14 }}
-                style={{
-                  top: `${coords.top}px`,
-                  left: `${coords.left}px`,
-                  maxHeight: 'calc(100dvh - 96px)',
-                }}
-                className="fixed w-72 overflow-y-auto p-4 rounded-2xl theme-modal border z-[75] space-y-4 select-none"
-              >
+          <ElasticLiquidPopover
+            open={open}
+            popoverRef={popoverRef}
+            origin="top right"
+            outerRadius={24}
+            style={{
+              top: `${coords.top}px`,
+              left: `${coords.left}px`,
+              maxHeight: 'calc(100dvh - 96px)',
+            }}
+            className="fixed w-72 overflow-y-auto p-4 z-[75]"
+          >
+            <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <span className="text-[12.5px] font-semibold text-[var(--theme-text)]">
                     外观与主题
@@ -240,9 +238,8 @@ export const ThemePopover: React.FC = () => {
                     style={{ accentColor: 'var(--theme-accent)' }}
                   />
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence>,
+            </div>
+          </ElasticLiquidPopover>,
           document.body
         )}
     </div>

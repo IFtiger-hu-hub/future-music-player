@@ -7,8 +7,25 @@
     --font-mono: "SF Mono", "JetBrains Mono", "Menlo", ui-monospace, monospace;
 
     --sidebar-width: 220px;
-    --topbar-height: 64px;
-    --transport-bar-height: 64px;
+    --topbar-height: 54px;
+    --transport-bar-height: 68px;
+
+    /* Prism Liquid UI — Concentric Superellipse Corner Scale */
+    --r-xs: 4px;
+    --r-sm: 8px;
+    --r-md: 14px;
+    --r-lg: 20px;
+    --r-xl: 24px;
+    --r-group: 26px;
+    --r-sheet: 28px;
+    --r-alert: 32px;
+
+    /* 4-Tier Surface Hierarchy (Light: 94 -> 98.5 -> 94 -> 89.5) */
+    --surface-page: #F2F3F6;
+    --surface-card: #FCFDFF;
+    --surface-block: #F2F3F6;
+    --surface-inset: rgba(15, 23, 42, 0.055);
+    --surface-sheet: #FCFDFF;
 
     /* Default Theme Variables (冷银 Cold Luxury Light) */
     --theme-base: #F5F6F8;
@@ -80,6 +97,15 @@
     -webkit-backdrop-filter: blur(28px) saturate(160%);
   }
 
+  /* Solid frosted surface for narrow-window overlay drawer (prevents text bleed-through) */
+  .app-sidebar-drawer {
+    background-color: color-mix(in srgb, var(--theme-surface) 95%, var(--theme-base) 5%);
+    border-right: 1px solid var(--theme-border);
+    box-shadow: var(--theme-shadow-lg);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+  }
+
   /* Smooth scroll-edge fade masks (eliminates harsh overflow clip lines) */
   .scroll-fade-y {
     -webkit-mask-image: linear-gradient(
@@ -120,24 +146,62 @@
     background-color: transparent;
   }
 
-  /* Floating Glass Island Transport Dock (Centered, Elevated, Airy) */
+  /* Floating Liquid Glass Island Transport Dock (Concentric R_outer=22, inset=10 -> R_inner=12) */
   .floating-island-dock {
-    background-color: color-mix(in srgb, var(--theme-surface) 76%, transparent);
-    border: 1px solid color-mix(in srgb, var(--theme-border) 65%, transparent);
+    border-radius: 22px;
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--surface-card) 86%, #ffffff 14%) 0%,
+      color-mix(in srgb, var(--surface-card) 74%, transparent) 100%
+    );
+    border: 0.75px solid rgba(15, 23, 42, 0.09);
     box-shadow:
-      inset 0 1px 0 var(--theme-specular),
+      inset 0 1px 0 rgba(255, 255, 255, 0.92),
+      inset 0 -0.5px 0 rgba(255, 255, 255, 0.52),
+      inset 0 0 0 1.2px rgba(110, 210, 255, 0.09),
       0 20px 48px -14px rgba(15, 23, 42, 0.16),
       0 4px 12px -2px rgba(15, 23, 42, 0.05);
     backdrop-filter: blur(36px) saturate(190%);
     -webkit-backdrop-filter: blur(36px) saturate(190%);
   }
 
-  /* Soft borderless surface container (depth via gentle fill, no harsh divider lines) */
+  /* iOS 26 Liquid Glass Surface (Directional Specular Rim + Chromatic Bevel + Outer Rim) */
+  .liquid-glass-surface {
+    background: linear-gradient(
+      180deg,
+      rgba(252, 253, 255, 0.88) 0%,
+      rgba(252, 253, 255, 0.78) 100%
+    );
+    border: 0.75px solid rgba(15, 23, 42, 0.1);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      inset 0 -0.6px 0 rgba(255, 255, 255, 0.58),
+      inset 0 0 0 1.2px rgba(110, 210, 255, 0.11),
+      inset 0 0 0 2.2px rgba(255, 175, 130, 0.05),
+      0 24px 56px -14px rgba(15, 23, 42, 0.2),
+      0 6px 18px -4px rgba(15, 23, 42, 0.08);
+    backdrop-filter: blur(34px) saturate(190%);
+    -webkit-backdrop-filter: blur(34px) saturate(190%);
+  }
+
+  /* Progressive Continuous Superellipse Corners (Chrome 139+ native squircle) */
+  @supports (corner-shape: squircle) {
+    .squircle,
+    .floating-island-dock,
+    .liquid-glass-surface,
+    .inset-group,
+    .theme-modal {
+      corner-shape: squircle;
+    }
+  }
+
+  /* 4-Tier Borderless Card Surface (depth via tone step, zero harsh borders) */
   .inset-group {
-    background-color: color-mix(in srgb, var(--theme-surface) 64%, transparent);
-    border-radius: 16px;
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
+    background-color: color-mix(in srgb, var(--surface-card) 78%, transparent);
+    border-radius: var(--r-xl);
+    box-shadow: inset 0 1px 0 var(--theme-specular);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
   }
 
   /* Elevated artwork frame with subtle ring & soft ambient elevation */
@@ -173,17 +237,40 @@ html[data-theme-mode="dark"] .app-sidebar {
 }
 
 html[data-theme-mode="dark"] .floating-island-dock {
-  background-color: color-mix(in srgb, var(--theme-elevated) 72%, rgba(10, 12, 16, 0.78));
-  border-color: rgba(255, 255, 255, 0.09);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface-sheet) 82%, rgba(255, 255, 255, 0.06)) 0%,
+    color-mix(in srgb, var(--surface-sheet) 74%, rgba(10, 12, 16, 0.85)) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.11);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 22px 54px -10px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -0.5px 0 rgba(255, 255, 255, 0.06),
+    inset 0 0 0 1.2px rgba(110, 210, 255, 0.08),
+    0 24px 58px -10px rgba(0, 0, 0, 0.72),
     0 4px 14px -2px rgba(0, 0, 0, 0.45);
+}
+
+html[data-theme-mode="dark"] .liquid-glass-surface {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface-sheet) 86%, rgba(255, 255, 255, 0.07)) 0%,
+    color-mix(in srgb, var(--surface-sheet) 78%, rgba(8, 10, 14, 0.88)) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -0.6px 0 rgba(255, 255, 255, 0.07),
+    inset 0 0 0 1.2px rgba(110, 210, 255, 0.1),
+    inset 0 0 0 2.2px rgba(255, 175, 130, 0.045),
+    0 28px 66px -12px rgba(0, 0, 0, 0.76),
+    0 8px 20px -4px rgba(0, 0, 0, 0.5);
 }
 
 html[data-theme-mode="dark"] .inset-group,
 html[data-theme-mode="dark"] .surface-bento {
-  background-color: rgba(255, 255, 255, 0.045);
+  background-color: color-mix(in srgb, var(--surface-card) 86%, rgba(255, 255, 255, 0.03));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 html[data-theme-mode="dark"] .surface-rack {

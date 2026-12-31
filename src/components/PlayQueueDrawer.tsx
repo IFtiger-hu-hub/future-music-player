@@ -15,6 +15,7 @@ import {
 import { usePlayerStore } from '../store/usePlayerStore';
 import { CanonicalTrack, SourceId } from '../types/music';
 import { formatTransportTime } from './FloatingPlayerBar';
+import { PRISM_SPRINGS } from './ui/ElasticLiquidMenu';
 
 const QUEUE_ROW_HEIGHT = 56;
 const QUEUE_OVERSCAN = 8;
@@ -81,9 +82,10 @@ const QueueVirtualRow: React.FC<QueueVirtualRowProps> = memo(
           height: `${QUEUE_ROW_HEIGHT - 4}px`,
           transform: `translate3d(0, ${virtualTopPx}px, 0)`,
           willChange: 'transform',
+          contain: 'layout style paint',
         }}
         onClick={() => onActivate(track, isCurrent)}
-        className={`group px-3 rounded-xl flex items-center gap-3 transition-colors cursor-pointer select-none ${
+        className={`group px-3 rounded-[16px] flex items-center gap-3 transition-colors cursor-pointer select-none ${
           isCurrent
             ? 'bg-[var(--theme-subtle)]'
             : 'hover:bg-[var(--theme-subtle)]'
@@ -347,16 +349,17 @@ const PlayQueueDrawerBody: React.FC = () => {
         className="fixed inset-0 z-[60] modal-backdrop bg-black/45 backdrop-blur-xs"
       />
 
-      {/* Right Inspector Floating Queue Sheet */}
+      {/* Right Inspector Floating Liquid Glass Queue Sheet (Concentric R_outer=26, p=8 -> R_inner=18) */}
       <motion.div
         role="dialog"
         aria-modal="true"
         aria-label="播放队列"
-        initial={{ opacity: 0, x: 24 }}
-        animate={{ opacity: 1, x: 0 }}
-        exit={{ opacity: 0, x: 24 }}
-        transition={{ type: 'spring', stiffness: 420, damping: 36 }}
-        className="fixed top-3 bottom-3 right-3 z-[61] w-[min(92vw,380px)] rounded-[20px] theme-modal border flex flex-col overflow-hidden"
+        initial={{ opacity: 0, x: 28, scale: 0.97 }}
+        animate={{ opacity: 1, x: 0, scale: 1 }}
+        exit={{ opacity: 0, x: 24, scale: 0.97, transition: { duration: 0.16 } }}
+        transition={PRISM_SPRINGS.stageExpand}
+        style={{ borderRadius: 26 }}
+        className="fixed top-3 bottom-3 right-3 z-[61] w-[min(92vw,384px)] liquid-glass-surface squircle flex flex-col overflow-hidden"
       >
         {/* Header */}
         <div

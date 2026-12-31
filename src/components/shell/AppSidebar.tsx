@@ -1,5 +1,6 @@
 import React from 'react';
-import { motion } from 'motion/react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Compass,
   Search,
@@ -138,11 +139,14 @@ export const AppSidebar: React.FC = () => {
     <aside
       aria-label="主导航侧栏"
       className={`${
-        collapsed ? 'w-[68px]' : 'w-[220px]'
-      } shrink-0 h-full flex flex-col app-sidebar select-none relative z-20 transition-[width] duration-250 ease-out`}
+        collapsed ? 'w-[68px]' : isMobileSheet ? 'w-[252px]' : 'w-[220px]'
+      } shrink-0 h-full flex flex-col ${
+        isMobileSheet ? 'app-sidebar-drawer' : 'app-sidebar'
+      } select-none relative z-20 transition-[width] duration-250 ease-out`}
     >
-      {/* Top Brand Logo + Collapse Toggle (Right of Logo when expanded; directly below Logo when collapsed) */}
+      {/* Top Brand Logo + Collapse Toggle (Draggable Window Region) */}
       <div
+        data-tauri-drag-region
         className={`${
           collapsed
             ? 'px-2 pt-3 pb-0.5 flex-col items-center gap-2'
@@ -420,19 +424,33 @@ export const AppSidebar: React.FC = () => {
         {renderSidebar(desktopCollapsed, false)}
       </div>
 
-      {mobileOpen && (
-        <div
-          onClick={() => setMobileSidebarOpen(false)}
-          className="fixed inset-0 z-40 bg-black/40 backdrop-blur-xs md:hidden flex"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="h-full shadow-2xl"
-          >
-            {renderSidebar(false, true)}
-          </div>
-        </div>
-      )}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {mobileOpen && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
+                onClick={() => setMobileSidebarOpen(false)}
+                className="fixed inset-0 z-[55] bg-black/45 backdrop-blur-xs md:hidden flex"
+              >
+                <motion.div
+                  initial={{ x: '-100%' }}
+                  animate={{ x: 0 }}
+                  exit={{ x: '-100%' }}
+                  transition={{ type: 'spring', stiffness: 400, damping: 36 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="h-full"
+                >
+                  {renderSidebar(false, true)}
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
     </>
   );
 };

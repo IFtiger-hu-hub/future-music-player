@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Search, Play, X, Clock } from 'lucide-react';
 import { usePlayerStore } from '../../store/usePlayerStore';
 import { formatDuration, toThumbnailCoverUrl } from '../TrackTable';
+import { PRISM_SPRINGS } from '../ui/ElasticLiquidMenu';
 
 const CommandPaletteBody: React.FC = () => {
   const setOpen = usePlayerStore((s) => s.setCommandPaletteOpen);
@@ -79,12 +80,13 @@ const CommandPaletteBody: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-label="快速搜索"
-        initial={{ scale: 0.98, opacity: 0, y: -6 }}
+        initial={{ scale: 1.06, opacity: 0, y: -8 }}
         animate={{ scale: 1, opacity: 1, y: 0 }}
-        exit={{ scale: 0.98, opacity: 0, y: -6 }}
-        transition={{ duration: 0.14 }}
+        exit={{ scale: 0.96, opacity: 0, y: -6, transition: { duration: 0.14 } }}
+        transition={PRISM_SPRINGS.alertEnter}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-2xl theme-modal backdrop-blur-2xl border overflow-hidden"
+        style={{ borderRadius: 28 }}
+        className="w-full max-w-lg liquid-glass-surface squircle overflow-hidden"
       >
         <div className="px-4 py-3 border-b border-[var(--theme-border)] flex items-center gap-2.5">
           <Search className="w-4 h-4 text-white/45 shrink-0" />

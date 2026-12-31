@@ -1,11 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { Search, X, ChevronDown, Check, Menu } from 'lucide-react';
 import { SourceId } from '../types/music';
 import { usePlayerStore } from '../store/usePlayerStore';
 import { ThemePopover } from './shell/ThemePopover';
 import { setMobileSidebarOpen } from './shell/libraryViewTab';
+import {
+  ElasticLiquidPopover,
+  PRISM_SPRINGS,
+} from './ui/ElasticLiquidMenu';
 
 const SOURCE_FILTERS: Array<{ id: SourceId | 'all'; label: string }> = [
   { id: 'all', label: '全部音源' },
@@ -27,6 +31,7 @@ export const TopSourceBar: React.FC = () => {
   const setCommandPaletteOpen = usePlayerStore((s) => s.setCommandPaletteOpen);
 
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
+  const [hoveredFilterId, setHoveredFilterId] = useState<string | null>(null);
   const [menuCoords, setMenuCoords] = useState<{ top: number; left: number }>({
     top: 52,
     left: 0,
@@ -88,8 +93,14 @@ export const TopSourceBar: React.FC = () => {
   };
 
   return (
-    <header className="shrink-0 h-[52px] sm:h-[54px] px-3.5 sm:px-6 lg:px-10 app-utility-bar flex items-center z-20 select-none">
-      <div className="w-full max-w-[1320px] mx-auto flex items-center justify-between gap-2.5 sm:gap-4">
+    <header
+      data-tauri-drag-region
+      className="shrink-0 h-[52px] sm:h-[54px] px-3.5 sm:px-6 lg:px-10 app-utility-bar flex items-center z-20 select-none"
+    >
+      <div
+        data-tauri-drag-region
+        className="w-full max-w-[1320px] mx-auto flex items-center justify-between gap-2.5 sm:gap-4"
+      >
         {/* Left: Mobile Sidebar Trigger + Adaptive Search Pill (Flush Left with Content) */}
         <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 max-w-md">
           <button
@@ -160,53 +171,64 @@ export const TopSourceBar: React.FC = () => {
 
           {typeof document !== 'undefined' &&
             createPortal(
-              <AnimatePresence>
-                {sourceMenuOpen && (
-                  <motion.div
-                    ref={sourceMenuRef}
-                    role="menu"
-                    aria-label="选择音源范围"
-                    initial={{ opacity: 0, y: 4, scale: 0.98 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                    transition={{ duration: 0.12 }}
-                    style={{
-                      top: `${menuCoords.top}px`,
-                      left: `${menuCoords.left}px`,
-                    }}
-                    className="fixed w-[156px] p-1.5 rounded-xl theme-modal border z-[75] space-y-0.5 select-none"
-                  >
-                    {SOURCE_FILTERS.map((filter) => {
-                      const selected = activeSourceFilter === filter.id;
-                      return (
-                        <button
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={selected}
-                          key={filter.id}
-                          onClick={() => {
-                            setActiveSourceFilter(filter.id);
-                            setSourceMenuOpen(false);
-                          }}
-                          className={`w-full px-2.5 py-1.5 rounded-lg text-[12px] flex items-center justify-between cursor-pointer transition-colors ${
-                            selected
-                              ? 'bg-[var(--theme-hover)] text-[var(--theme-text)] font-semibold'
-                              : 'text-[var(--theme-secondary)] hover:text-[var(--theme-text)] hover:bg-[var(--theme-subtle)]'
-                          }`}
-                        >
-                          <span>{filter.label}</span>
-                          {selected && (
-                            <Check
-                              className="w-3.5 h-3.5 shrink-0"
-                              style={{ color: 'var(--theme-accent)' }}
-                            />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                )}
-              </AnimatePresence>,
+              <ElasticLiquidPopover
+                open={sourceMenuOpen}
+                popoverRef={sourceMenuRef}
+                role="menu"
+                ariaLabel="选择音源范围"
+                origin="top right"
+                outerRadius={22}
+                style={{
+                  top: `${menuCoords.top}px`,
+                  left: `${menuCoords.left}px`,
+                }}
+                className="fixed w-[164px] p-1.5 z-[75]"
+              >
+                <div
+                  className="space-y-0.5"
+                  onMouseLeave={() => setHoveredFilterId(null)}
+                >
+                  {SOURCE_FILTERS.map((filter) => {
+                    const selected = activeSourceFilter === filter.id;
+                    const highlighted =
+                      hoveredFilterId === filter.id ||
+                      (hoveredFilterId === null && selected);
+                    return (
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        key={filter.id}
+                        onMouseEnter={() => setHoveredFilterId(filter.id)}
+                        onClick={() => {
+                          setActiveSourceFilter(filter.id);
+                          setSourceMenuOpen(false);
+                        }}
+                        className={`relative w-full px-3 py-1.5 rounded-[16px] text-[12.5px] flex items-center justify-between cursor-pointer transition-colors ${
+                          selected
+                            ? 'text-[var(--theme-text)] font-semibold'
+                            : 'text-[var(--theme-secondary)] hover:text-[var(--theme-text)]'
+                        }`}
+                      >
+                        {highlighted && (
+                          <motion.span
+                            layoutId="source-filter-glide"
+                            transition={PRISM_SPRINGS.highlightGlide}
+                            className="absolute inset-0 rounded-[16px] bg-[var(--theme-hover)] pointer-events-none"
+                          />
+                        )}
+                        <span className="relative z-10">{filter.label}</span>
+                        {selected && (
+                          <Check
+                            className="relative z-10 w-3.5 h-3.5 shrink-0"
+                            style={{ color: 'var(--theme-accent)' }}
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </ElasticLiquidPopover>,
               document.body
             )}
         </div>

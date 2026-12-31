@@ -75,10 +75,32 @@ export function applyThemeVariablesToDom(
   root.setAttribute('data-theme', p.id);
   root.setAttribute('data-theme-mode', p.dark ? 'dark' : 'light');
 
-  // Core surface & typography tokens
+  // 4-tier Surface Hierarchy (Page -> Card -> Block -> Inset) + Elevated Dark Sheets
   root.style.setProperty('--theme-base', p.base);
   root.style.setProperty('--theme-surface', p.surface);
   root.style.setProperty('--theme-elevated', p.elevated);
+  root.style.setProperty(
+    '--surface-page',
+    p.base
+  );
+  root.style.setProperty(
+    '--surface-card',
+    p.surface
+  );
+  root.style.setProperty(
+    '--surface-block',
+    p.dark ? p.elevated : p.base
+  );
+  root.style.setProperty(
+    '--surface-inset',
+    p.dark
+      ? 'rgba(255, 255, 255, 0.085)'
+      : 'rgba(15, 23, 42, 0.06)'
+  );
+  root.style.setProperty(
+    '--surface-sheet',
+    p.dark ? p.elevated : p.surface
+  );
   root.style.setProperty('--theme-text', p.text);
   root.style.setProperty('--theme-secondary', p.secondary);
   root.style.setProperty('--theme-muted', p.muted);

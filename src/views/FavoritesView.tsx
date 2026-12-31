@@ -301,7 +301,7 @@ export const FavoritesView: React.FC = () => {
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 sm:gap-5 items-stretch">
           {/* Left 7 cols on xl: Theme-Adaptive Atmospheric Frosted Artwork Hero */}
           {heroTrack && (
-            <div className="xl:col-span-7 relative rounded-[18px] inset-group overflow-hidden p-4 sm:p-6 flex flex-row items-center gap-4 sm:gap-6 shadow-[inset_0_1px_0_var(--theme-specular),var(--theme-shadow-sm)]">
+            <div className="xl:col-span-7 relative rounded-[26px] inset-group squircle overflow-hidden p-4 sm:p-5 flex flex-row items-center gap-4 sm:gap-6 shadow-[inset_0_1px_0_var(--theme-specular),var(--theme-shadow-sm)]">
               {/* Gentle Blurred Cover Color Wash (Adapts cleanly to Light & Dark) */}
               <img
                 src={heroTrack.coverUrl}
@@ -323,7 +323,7 @@ export const FavoritesView: React.FC = () => {
                 type="button"
                 onClick={() => setStageOpen(true)}
                 aria-label={`展开 ${heroTrack.title} 全屏舞台`}
-                className="relative z-10 w-24 h-24 sm:w-36 sm:h-36 rounded-xl overflow-hidden shrink-0 artwork-frame bg-[var(--theme-subtle)] group cursor-pointer"
+                className="relative z-10 w-24 h-24 sm:w-36 sm:h-36 rounded-[14px] overflow-hidden shrink-0 artwork-frame bg-[var(--theme-subtle)] group cursor-pointer"
               >
                 <img
                   src={heroTrack.coverUrl}
@@ -405,9 +405,9 @@ export const FavoritesView: React.FC = () => {
                     trackIds: st.trackIds,
                   })
                 }
-                className="group h-full rounded-[16px] bg-[var(--theme-subtle)] hover:bg-[var(--theme-hover)] px-3.5 py-3 flex items-center gap-3.5 cursor-pointer transition-colors"
+                className="group h-full rounded-[20px] squircle bg-[var(--theme-subtle)] hover:bg-[var(--theme-hover)] p-2.5 flex items-center gap-3.5 cursor-pointer transition-colors"
               >
-                <div className="relative w-14 h-14 rounded-xl overflow-hidden shrink-0 bg-[var(--theme-elevated)] ring-1 ring-[var(--theme-cover-ring)]">
+                <div className="relative w-14 h-14 rounded-[10px] overflow-hidden shrink-0 bg-[var(--theme-elevated)] ring-1 ring-[var(--theme-cover-ring)]">
                   <img
                     src={st.coverUrl}
                     alt={st.title}

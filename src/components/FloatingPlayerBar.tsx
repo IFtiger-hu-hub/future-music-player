@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Play,
   Pause,
@@ -27,6 +27,8 @@ import {
   updateNativeMediaSession,
 } from '../services/audioEngine';
 import { useSidebarCollapsed } from './shell/libraryViewTab';
+import { registerDockElement } from './ui/dockRectBus';
+import { ElasticLiquidPopover } from './ui/ElasticLiquidMenu';
 
 const SOURCE_LABELS: Record<SourceId, { name: string; badge: string; short: string }> = {
   huawei: { name: '华为音乐 VIP', badge: '华为VIP', short: '华为' },
@@ -679,25 +681,24 @@ export const FloatingPlayerBar: React.FC = () => {
       {/* Persistent HTML5 Audio + 10-Band Parametric EQ Engine */}
       <AudioEngineHost onBufferedPercentChange={setBufferedPercent} />
 
-      {/* Centered Floating Glass Island Dock aligned pixel-for-pixel with main content width */}
-      {!isStageOpen && (
-        <div
-          className={`pointer-events-none fixed bottom-3 sm:bottom-4 left-0 ${
-            sidebarCollapsed ? 'md:left-[68px]' : 'md:left-[220px]'
-          } right-0 z-30 flex justify-center px-3.5 sm:px-6 lg:px-10 transition-[left] duration-250 ease-out`}
-        >
-          <motion.section
-            layoutId="player-morph-shell"
-            aria-label="播放控制坞"
-            style={{ borderRadius: 18 }}
-            transition={{
-              type: 'spring',
-              stiffness: 340,
-              damping: 34,
-              mass: 0.9,
-            }}
-            className="pointer-events-auto relative overflow-visible w-full max-w-[1320px] h-[64px] md:h-[68px] px-3.5 sm:px-5 floating-island-dock select-none grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(210px,1fr)_minmax(280px,1.45fr)_minmax(190px,1fr)] items-center gap-3 sm:gap-5"
+      {/* Centered Floating Liquid Glass Island Dock (Concentric R_outer=22, inset=10 -> R_inner=12) */}
+      <AnimatePresence>
+        {!isStageOpen && (
+          <motion.div
+            key="floating-dock-shell"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0, transition: { duration: 0.14 } }}
+            transition={{ duration: 0.2 }}
+            className={`pointer-events-none fixed bottom-3 sm:bottom-4 left-0 ${
+              sidebarCollapsed ? 'md:left-[68px]' : 'md:left-[220px]'
+            } right-0 z-30 flex justify-center px-3.5 sm:px-6 lg:px-10 transition-[left] duration-250 ease-out`}
           >
+            <section
+              ref={registerDockElement}
+              aria-label="播放控制坞"
+              className="pointer-events-auto relative overflow-visible w-full max-w-[1320px] h-[64px] md:h-[68px] px-2.5 sm:px-4 floating-island-dock select-none grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(210px,1fr)_minmax(280px,1.45fr)_minmax(190px,1fr)] items-center gap-3 sm:gap-5"
+            >
             {/* Mobile / Narrow-Window Embedded Bottom Progress Rail (< md) */}
             <div className="md:hidden absolute inset-x-4 bottom-0 z-20 flex items-center">
               <TactileDockScrubber
@@ -713,7 +714,7 @@ export const FloatingPlayerBar: React.FC = () => {
                 onClick={handleOpenStage}
                 title="展开播放舞台"
                 aria-label="展开全屏沉浸式音乐舞台"
-                className="relative w-11 h-11 rounded-[11px] overflow-hidden shrink-0 cursor-pointer group artwork-frame bg-[var(--theme-subtle)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]"
+                className="relative w-11 h-11 md:w-12 md:h-12 rounded-[12px] overflow-hidden shrink-0 cursor-pointer group artwork-frame bg-[var(--theme-subtle)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]"
               >
                 <img
                   src={toCompactCoverUrl(currentTrack.coverUrl)}
@@ -782,33 +783,36 @@ export const FloatingPlayerBar: React.FC = () => {
                       {signalMeta.codecLabel} · {signalMeta.sourceBadge}
                     </button>
 
-                    {sourceMenuOpen && hasMultipleSources && (
-                      <div className="absolute bottom-7 left-0 min-w-[172px] p-1 rounded-xl theme-modal border z-50">
-                        {currentTrack.bindings.map((b) => {
-                          const info = SOURCE_LABELS[b.source];
-                          const selected = activeSourceForPlayback === b.source;
-                          return (
-                            <button
-                              type="button"
-                              key={b.source}
-                              onClick={() => {
-                                switchPlaybackSource(b.source);
-                                setSourceMenuOpen(false);
-                              }}
-                              className="w-full px-2.5 py-1.5 rounded-lg text-[11.5px] flex items-center justify-between gap-3 hover:bg-[var(--theme-subtle)] text-[var(--theme-text)] cursor-pointer"
-                            >
-                              <span className="font-medium">{info.name}</span>
-                              <span className="flex items-center gap-1.5 text-[10.5px] font-mono-tabular text-[var(--theme-muted)]">
-                                <span>{b.formatLabel || b.quality}</span>
-                                {selected && (
-                                  <Check className="w-3 h-3 text-[var(--theme-accent)]" />
-                                )}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                    <ElasticLiquidPopover
+                      open={sourceMenuOpen && hasMultipleSources}
+                      origin="bottom left"
+                      outerRadius={20}
+                      className="absolute bottom-8 left-0 min-w-[184px] p-1.5 z-50 space-y-0.5"
+                    >
+                      {currentTrack.bindings.map((b) => {
+                        const info = SOURCE_LABELS[b.source];
+                        const selected = activeSourceForPlayback === b.source;
+                        return (
+                          <button
+                            type="button"
+                            key={b.source}
+                            onClick={() => {
+                              switchPlaybackSource(b.source);
+                              setSourceMenuOpen(false);
+                            }}
+                            className="w-full px-3 py-1.5 rounded-[14px] text-[11.5px] flex items-center justify-between gap-3 hover:bg-[var(--theme-subtle)] text-[var(--theme-text)] cursor-pointer transition-colors"
+                          >
+                            <span className="font-medium">{info.name}</span>
+                            <span className="flex items-center gap-1.5 text-[10.5px] font-mono-tabular text-[var(--theme-muted)]">
+                              <span>{b.formatLabel || b.quality}</span>
+                              {selected && (
+                                <Check className="w-3 h-3 text-[var(--theme-accent)]" />
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </ElasticLiquidPopover>
                   </div>
                 </div>
               </div>
@@ -1062,9 +1066,10 @@ export const FloatingPlayerBar: React.FC = () => {
                 </div>
               </div>
             </div>
-          </motion.section>
-        </div>
-      )}
+            </section>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </>
   );
 };

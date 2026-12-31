@@ -1,5 +1,5 @@
 import { Suspense, lazy, memo, useEffect } from 'react';
-import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { listen } from '@tauri-apps/api/event';
 import { usePlayerStore } from './store/usePlayerStore';
 import { initBridgePort, musicGateway } from './services/musicGateway';
@@ -41,9 +41,12 @@ const SettingsView = lazy(() =>
  */
 const AmbientCanvasWash = memo(function AmbientCanvasWash() {
   const coverUrl = usePlayerStore((s) => s.currentTrack.coverUrl);
-  const dominantColors = usePlayerStore((s) => s.currentTrack.dominantColors);
-  const primaryGlow = dominantColors?.[0] || 'var(--theme-accent)';
-  const secondaryGlow = dominantColors?.[1] || 'var(--theme-accent)';
+  const primaryGlow =
+    usePlayerStore((s) => s.currentTrack.dominantColors?.[0]) ||
+    'var(--theme-accent)';
+  const secondaryGlow =
+    usePlayerStore((s) => s.currentTrack.dominantColors?.[1]) ||
+    'var(--theme-accent)';
 
   return (
     <div
@@ -104,11 +107,11 @@ function ToastStack() {
               type="button"
               key={t.id}
               onClick={() => dismissToast(t.id)}
-              initial={{ opacity: 0, y: 12, scale: 0.96 }}
+              initial={{ opacity: 0, y: -8, scale: 0.92 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.96 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-              className="w-full text-left px-3.5 py-2.5 rounded-2xl theme-modal border pointer-events-auto cursor-pointer transition"
+              exit={{ opacity: 0, y: -6, scale: 0.94, transition: { duration: 0.14 } }}
+              transition={{ type: 'spring', stiffness: 400, damping: 29 }}
+              className="w-full text-left px-4 py-2.5 rounded-[18px] liquid-glass-surface squircle pointer-events-auto cursor-pointer transition"
               title="点击关闭"
             >
               <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--theme-text)]">
@@ -287,9 +290,10 @@ export function App() {
         } else if (s.isPlayQueueOpen) {
           s.setPlayQueueOpen(false);
         } else if (s.isStageOpen) {
-          s.setStageOpen(false);
           if (typeof document !== 'undefined' && document.fullscreenElement) {
             void document.exitFullscreen().catch(() => {});
+          } else {
+            s.setStageOpen(false);
           }
         }
         return;
@@ -364,11 +368,9 @@ export function App() {
         </div>
       </div>
 
-      {/* Shared-Element Morph Group: Floating Player Bar <-> Fullscreen Stage */}
-      <LayoutGroup id="player-stage-morph">
-        <FloatingPlayerBar />
-        <AmbientLyricStage />
-      </LayoutGroup>
+      {/* Floating Liquid Glass Dock & Smooth Clip-Path Expanding Stage */}
+      <FloatingPlayerBar />
+      <AmbientLyricStage />
 
       {/* Desktop Floating Lyric Overlay */}
       <DesktopLyricOverlay />

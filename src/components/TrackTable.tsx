@@ -9,6 +9,7 @@ import React, {
 import { Play, Heart, ListPlus, FolderPlus, Trash2 } from 'lucide-react';
 import { CanonicalTrack, PlaylistItem, SourceId } from '../types/music';
 import { usePlayerStore } from '../store/usePlayerStore';
+import { ElasticLiquidPopover } from './ui/ElasticLiquidMenu';
 
 const SOURCE_LABELS: Record<SourceId, string> = {
   huawei: '华为',
@@ -99,7 +100,7 @@ const TrackRow: React.FC<TrackRowProps> = memo(
         role="row"
         aria-rowindex={index + 1}
         onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
-        style={{ height: `${ROW_HEIGHT}px` }}
+        style={{ height: `${ROW_HEIGHT}px`, contain: 'layout style paint' }}
         className={`group grid grid-cols-[28px_minmax(0,1fr)_auto] sm:grid-cols-[36px_minmax(0,1fr)_112px_92px] lg:grid-cols-[38px_2.2fr_1.15fr_132px_104px] gap-2.5 sm:gap-3 lg:gap-4 items-center px-2 sm:px-3.5 rounded-xl transition-colors duration-120 cursor-pointer relative ${
           isCurrent
             ? 'bg-[var(--theme-hover)]'
@@ -265,11 +266,16 @@ const TrackRow: React.FC<TrackRowProps> = memo(
               >
                 <FolderPlus className="w-3.5 h-3.5" />
               </button>
-              {menuOpen && (
+              <ElasticLiquidPopover
+                open={menuOpen}
+                origin="bottom right"
+                outerRadius={20}
+                className="absolute right-0 bottom-8 z-40 w-44 p-1.5"
+              >
                 <div
                   onClick={(e) => e.stopPropagation()}
                   onMouseLeave={() => setMenuOpen(false)}
-                  className="absolute right-0 bottom-7 z-40 w-44 py-1.5 rounded-xl theme-modal border"
+                  className="space-y-0.5"
                 >
                   {localPlaylists.map((pl) => (
                     <button
@@ -284,13 +290,13 @@ const TrackRow: React.FC<TrackRowProps> = memo(
                         );
                         setMenuOpen(false);
                       }}
-                      className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--theme-text)] hover:bg-[var(--theme-subtle)] truncate cursor-pointer"
+                      className="w-full text-left px-3 py-1.5 rounded-[14px] text-[12px] text-[var(--theme-text)] hover:bg-[var(--theme-hover)] truncate cursor-pointer transition-colors"
                     >
                       {pl.name}
                     </button>
                   ))}
                 </div>
-              )}
+              </ElasticLiquidPopover>
             </div>
           )}
 
